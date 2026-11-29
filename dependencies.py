@@ -11,6 +11,7 @@ import models
 from database import get_db
 from repositories.user_repository import UserRepository
 from security import decode_access_token, oauth2_scheme
+from services.llm_service import LLMService
 
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 
@@ -90,3 +91,11 @@ class RateLimiter:
                 ),
                 headers={"Retry-After": str(retry_after)},
             )
+
+
+def get_llm_service() -> LLMService:
+    """Provides an LLMService instance configured with application settings."""
+    return LLMService()
+
+
+LLMServiceDep = Annotated[LLMService, Depends(get_llm_service)]

@@ -1,7 +1,14 @@
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from fastapi import status
+from httpx import AsyncClient
+from openai import APIConnectionError
 
+from dependencies import get_llm_service
+from main import app
+from security import create_access_token
 from services.llm_service import LLMService
 
 
@@ -44,3 +51,98 @@ async def test_llm_service_ollama_default_config() -> None:
     service = LLMService()
     assert service.model == "qwen2.5-coder:1.5b"
     assert service.base_url == "http://localhost:11434/v1"
+
+
+@pytest.mark.asyncio
+async def test_generate_endpoint_success(client: AsyncClient) -> None:
+    """Verifies authenticated POST /llm/generate returns HTTP 200 with AI response."""
+    reg_res = await client.post(
+        "/register",
+        json={
+            "username": "llm_user",
+            "email": "llm_user@example.com",
+            "password": "password123",
+        },
+    )
+    user_id = reg_res.json()["id"]
+    token = create_access_token(subject=user_id)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    mock_service = MagicMock(spec=LLMService)
+    mock_service.model = "qwen2.5-coder:1.5b"
+    mock_service.generate_completion = AsyncMock(
+        return_value="Generated FastAPI explanation."
+    )
+
+    app.dependency_overrides[get_llm_service] = lambda: mock_service
+    try:
+        response = await client.post(
+            "/llm/generate",
+            json={
+                "prompt": "Explain dependency injection",
+                "temperature": 0.5,
+                "max_tokens": 250,
+            },
+            headers=headers,
+        )
+    finally:
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert response.status_code == status.HTTP_200_OK
+    data = response.json()
+    assert data["model"] == "qwen2.5-coder:1.5b"
+    assert data["response"] == "Generated FastAPI explanation."
+    mock_service.generate_completion.assert_awaited_once_with(
+        prompt="Explain dependency injection",
+        system_prompt="You are a helpful AI backend assistant.",
+        temperature=0.5,
+        max_tokens=250,
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_endpoint_unauthorized(client: AsyncClient) -> None:
+    """Verifies unauthenticated POST /llm/generate is rejected with HTTP 401."""
+    response = await client.post(
+        "/llm/generate",
+        json={"prompt": "Hello LLM"},
+    )
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+@pytest.mark.asyncio
+async def test_generate_endpoint_upstream_connection_error(
+    client: AsyncClient,
+) -> None:
+    """Verifies APIConnectionError from LLM provider maps to HTTP 502 Bad Gateway."""
+    reg_res = await client.post(
+        "/register",
+        json={
+            "username": "llm_err_user",
+            "email": "llm_err@example.com",
+            "password": "password123",
+        },
+    )
+    user_id = reg_res.json()["id"]
+    token = create_access_token(subject=user_id)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    mock_service = MagicMock(spec=LLMService)
+    mock_service.model = "qwen2.5-coder:1.5b"
+    mock_request = httpx.Request("POST", "http://localhost:11434/v1/chat/completions")
+    mock_service.generate_completion = AsyncMock(
+        side_effect=APIConnectionError(request=mock_request)
+    )
+
+    app.dependency_overrides[get_llm_service] = lambda: mock_service
+    try:
+        response = await client.post(
+            "/llm/generate",
+            json={"prompt": "Trigger connection error"},
+            headers=headers,
+        )
+    finally:
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+    assert response.json()["detail"] == "LLM service is currently unavailable."
