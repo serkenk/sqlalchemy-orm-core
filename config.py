@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     # Ollama Local LLM Configuration
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "qwen2.5-coder:1.5b"
+    OLLAMA_EMBEDDING_MODEL: str = "nomic-embed-text"
 
     model_config = SettingsConfigDict(
         env_file=".env",

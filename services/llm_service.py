@@ -67,11 +67,13 @@ class LLMService:
         self,
         client: Any | None = None,
         model: str | None = None,
+        embedding_model: str | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
     ) -> None:
         self._client = client
         self.model = model or settings.OLLAMA_MODEL
+        self.embedding_model = embedding_model or settings.OLLAMA_EMBEDDING_MODEL
         self.base_url = base_url or f"{settings.OLLAMA_BASE_URL}/v1"
         self.api_key = api_key or "ollama"
 
@@ -174,3 +176,12 @@ class LLMService:
             raise ValueError(
                 "LLM returned invalid JSON schema for review analysis."
             ) from exc
+
+    async def create_embedding(self, text: str) -> list[float]:
+        """Generates a dense vector embedding for the given input text."""
+        response = await self.client.embeddings.create(
+            model=self.embedding_model,
+            input=text,
+        )
+        embedding: list[float] = response.data[0].embedding
+        return embedding

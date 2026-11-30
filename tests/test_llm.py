@@ -56,7 +56,30 @@ async def test_llm_service_ollama_default_config() -> None:
     """
     service = LLMService()
     assert service.model == "qwen2.5-coder:1.5b"
+    assert service.embedding_model == "nomic-embed-text"
     assert service.base_url == "http://localhost:11434/v1"
+
+
+@pytest.mark.asyncio
+async def test_create_embedding_success() -> None:
+    """Verifies that LLMService extracts the vector embedding list from response."""
+    mock_embedding_item = MagicMock()
+    mock_embedding_item.embedding = [0.1, -0.2, 0.3, 0.4]
+
+    mock_response = MagicMock()
+    mock_response.data = [mock_embedding_item]
+
+    mock_client = AsyncMock()
+    mock_client.embeddings.create.return_value = mock_response
+
+    llm_service = LLMService(client=mock_client, embedding_model="nomic-embed-text")
+    result = await llm_service.create_embedding(text="Sample semantic text")
+
+    assert result == [0.1, -0.2, 0.3, 0.4]
+    mock_client.embeddings.create.assert_awaited_once_with(
+        model="nomic-embed-text",
+        input="Sample semantic text",
+    )
 
 
 @pytest.mark.asyncio
