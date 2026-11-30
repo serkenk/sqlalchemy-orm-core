@@ -63,3 +63,28 @@ async def generate_sql_endpoint(
         model=llm_service.model,
         sql=sql_output,
     )
+
+
+@router.post(
+    "/extract-invoice",
+    response_model=schemas.ExtractedInvoiceData,
+    dependencies=[Depends(RateLimiter(times=5, seconds=60))],
+)
+async def extract_invoice_endpoint(
+    request: schemas.EmailExtractRequest,
+    current_user: CurrentUser,
+    llm_service: LLMServiceDep,
+) -> schemas.ExtractedInvoiceData:
+    """Extracts structured invoice fields from raw email text."""
+    try:
+        return await llm_service.extract_invoice_data(email_text=request.email_text)
+    except (APIConnectionError, APIStatusError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="LLM service is currently unavailable.",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc

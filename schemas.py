@@ -86,6 +86,7 @@ class LLMGenerateResponse(BaseModel):
     model: str
     response: str
 
+
 class LLMSQLRequest(BaseModel):
     query: str = Field(
         ...,
@@ -98,3 +99,28 @@ class LLMSQLRequest(BaseModel):
 class LLMSQLResponse(BaseModel):
     model: str
     sql: str
+
+
+class EmailExtractRequest(BaseModel):
+    email_text: str = Field(
+        ...,
+        min_length=10,
+        max_length=3000,
+        description="Raw email text containing invoice or payment details.",
+    )
+
+
+class ExtractedInvoiceData(BaseModel):
+    sender_name: str = Field(
+        ...,
+        description="Name of the person or company sending the invoice.",
+    )
+    invoice_amount: float = Field(
+        ...,
+        ge=0.0,
+        description="Total numeric amount to be paid, excluding currency symbol.",
+    )
+    due_date: str = Field(
+        ...,
+        description="Payment due date in YYYY-MM-DD format, or 'UNKNOWN' if missing.",
+    )

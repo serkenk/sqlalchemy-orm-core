@@ -6,10 +6,15 @@ from fastapi import status
 from httpx import AsyncClient
 from openai import APIConnectionError
 
+import schemas
 from dependencies import get_llm_service
 from main import app
 from security import create_access_token
-from services.llm_service import SQL_GUARDRAIL_SYSTEM_PROMPT, LLMService
+from services.llm_service import (
+    INVOICE_EXTRACT_SYSTEM_PROMPT,
+    SQL_GUARDRAIL_SYSTEM_PROMPT,
+    LLMService,
+)
 
 
 @pytest.mark.asyncio
@@ -228,3 +233,144 @@ async def test_generate_sql_endpoint_unauthorized(client: AsyncClient) -> None:
         json={"query": "List all users"},
     )
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+@pytest.mark.asyncio
+async def test_extract_invoice_data_success() -> None:
+    """Verifies extract_invoice_data parses valid JSON into ExtractedInvoiceData."""
+    mock_choice = MagicMock()
+    mock_choice.message.content = (
+        '{"sender_name": "Acme Cloud Corp", "invoice_amount": 249.99, '
+        '"due_date": "2026-12-15"}'
+    )
+
+    mock_response = MagicMock()
+    mock_response.choices = [mock_choice]
+
+    mock_client = AsyncMock()
+    mock_client.chat.completions.create.return_value = mock_response
+
+    llm_service = LLMService(client=mock_client, model="qwen2.5-coder:1.5b")
+    sample_email = "Hello, your Acme Cloud Corp invoice of $249.99 is due 2026-12-15."
+    result = await llm_service.extract_invoice_data(email_text=sample_email)
+
+    assert isinstance(result, schemas.ExtractedInvoiceData)
+    assert result.sender_name == "Acme Cloud Corp"
+    assert result.invoice_amount == 249.99
+    assert result.due_date == "2026-12-15"
+    mock_client.chat.completions.create.assert_awaited_once_with(
+        model="qwen2.5-coder:1.5b",
+        messages=[
+            {"role": "system", "content": INVOICE_EXTRACT_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": f"<email_text>\n{sample_email}\n</email_text>",
+            },
+        ],
+        temperature=0.0,
+        max_tokens=200,
+        response_format={"type": "json_object"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_extract_invoice_data_invalid_json() -> None:
+    """Verifies malformed LLM JSON output raises ValueError."""
+    mock_choice = MagicMock()
+    mock_choice.message.content = (
+        '{"sender_name": "Acme", "invoice_amount": "not_a_num"}'  # noqa: E501
+    )
+
+    mock_response = MagicMock()
+    mock_response.choices = [mock_choice]
+
+    mock_client = AsyncMock()
+    mock_client.chat.completions.create.return_value = mock_response
+
+    llm_service = LLMService(client=mock_client, model="qwen2.5-coder:1.5b")
+    with pytest.raises(ValueError, match="invalid JSON schema"):
+        await llm_service.extract_invoice_data(
+            email_text="Sample invoice email content."
+        )
+
+
+@pytest.mark.asyncio
+async def test_extract_invoice_endpoint_success(client: AsyncClient) -> None:
+    """Verifies authenticated POST /llm/extract-invoice returns HTTP 200 JSON."""
+    reg_res = await client.post(
+        "/register",
+        json={
+            "username": "invoice_user",
+            "email": "invoice_user@example.com",
+            "password": "password123",
+        },
+    )
+    user_id = reg_res.json()["id"]
+    token = create_access_token(subject=user_id)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    mock_service = MagicMock(spec=LLMService)
+    mock_service.extract_invoice_data = AsyncMock(
+        return_value=schemas.ExtractedInvoiceData(
+            sender_name="AWS Billing",
+            invoice_amount=120.50,
+            due_date="2026-12-20",
+        )
+    )
+
+    app.dependency_overrides[get_llm_service] = lambda: mock_service
+    try:
+        response = await client.post(
+            "/llm/extract-invoice",
+            json={
+                "email_text": "Dear customer, AWS Billing total is $120.50 due 2026-12-20."  # noqa: E501
+            },
+            headers=headers,
+        )
+    finally:
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert response.status_code == status.HTTP_200_OK
+    data = response.json()
+    assert data == {
+        "sender_name": "AWS Billing",
+        "invoice_amount": 120.5,
+        "due_date": "2026-12-20",
+    }
+
+
+@pytest.mark.asyncio
+async def test_extract_invoice_endpoint_invalid_llm_output(
+    client: AsyncClient,
+) -> None:
+    """Verifies schema validation failure from LLM maps to HTTP 502 Bad Gateway."""
+    reg_res = await client.post(
+        "/register",
+        json={
+            "username": "invoice_err_user",
+            "email": "invoice_err@example.com",
+            "password": "password123",
+        },
+    )
+    user_id = reg_res.json()["id"]
+    token = create_access_token(subject=user_id)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    mock_service = MagicMock(spec=LLMService)
+    mock_service.extract_invoice_data = AsyncMock(
+        side_effect=ValueError(
+            "LLM returned invalid JSON schema for invoice extraction."
+        )
+    )
+
+    app.dependency_overrides[get_llm_service] = lambda: mock_service
+    try:
+        response = await client.post(
+            "/llm/extract-invoice",
+            json={"email_text": "Malformed response trigger email text."},
+            headers=headers,
+        )
+    finally:
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
