@@ -85,3 +85,16 @@ class LLMGenerateRequest(BaseModel):
 class LLMGenerateResponse(BaseModel):
     model: str
     response: str
+
+class LLMSQLRequest(BaseModel):
+    query: str = Field(
+        ...,
+        min_length=3,
+        max_length=500,
+        description="Natural language query to translate into PostgreSQL SELECT.",
+    )
+
+
+class LLMSQLResponse(BaseModel):
+    model: str
+    sql: str

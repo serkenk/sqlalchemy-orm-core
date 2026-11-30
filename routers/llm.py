@@ -38,3 +38,28 @@ async def generate_text_endpoint(
         model=llm_service.model,
         response=generated_text,
     )
+
+
+@router.post(
+    "/sql",
+    response_model=schemas.LLMSQLResponse,
+    dependencies=[Depends(RateLimiter(times=5, seconds=60))],
+)
+async def generate_sql_endpoint(
+    request: schemas.LLMSQLRequest,
+    current_user: CurrentUser,
+    llm_service: LLMServiceDep,
+) -> schemas.LLMSQLResponse:
+    """Translates natural language into a read-only SQL query with strict guardrails."""
+    try:
+        sql_output = await llm_service.generate_sql_query(user_query=request.query)
+    except (APIConnectionError, APIStatusError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="LLM service is currently unavailable.",
+        ) from exc
+
+    return schemas.LLMSQLResponse(
+        model=llm_service.model,
+        sql=sql_output,
+    )

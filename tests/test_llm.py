@@ -9,7 +9,7 @@ from openai import APIConnectionError
 from dependencies import get_llm_service
 from main import app
 from security import create_access_token
-from services.llm_service import LLMService
+from services.llm_service import SQL_GUARDRAIL_SYSTEM_PROMPT, LLMService
 
 
 @pytest.mark.asyncio
@@ -146,3 +146,85 @@ async def test_generate_endpoint_upstream_connection_error(
 
     assert response.status_code == status.HTTP_502_BAD_GATEWAY
     assert response.json()["detail"] == "LLM service is currently unavailable."
+
+
+@pytest.mark.asyncio
+async def test_generate_sql_query_guardrails() -> None:
+    """Verifies generate_sql_query wraps user input and enforces strict guardrails."""
+    mock_choice = MagicMock()
+    mock_choice.message.content = "SELECT id, username FROM users;"
+
+    mock_response = MagicMock()
+    mock_response.choices = [mock_choice]
+
+    mock_client = AsyncMock()
+    mock_client.chat.completions.create.return_value = mock_response
+
+    llm_service = LLMService(client=mock_client, model="qwen2.5-coder:1.5b")
+    result = await llm_service.generate_sql_query(
+        user_query="Get all user IDs and usernames"
+    )
+
+    assert result == "SELECT id, username FROM users;"
+    mock_client.chat.completions.create.assert_awaited_once_with(
+        model="qwen2.5-coder:1.5b",
+        messages=[
+            {"role": "system", "content": SQL_GUARDRAIL_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": "<user_query>\nGet all user IDs and usernames\n</user_query>",  # noqa: E501
+            },
+        ],
+        temperature=0.1,
+        max_tokens=300,
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_sql_endpoint_success(client: AsyncClient) -> None:
+    """Verifies authenticated POST /llm/sql returns HTTP 200 with SQL query."""
+    reg_res = await client.post(
+        "/register",
+        json={
+            "username": "sql_user",
+            "email": "sql_user@example.com",
+            "password": "password123",
+        },
+    )
+    user_id = reg_res.json()["id"]
+    token = create_access_token(subject=user_id)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    mock_service = MagicMock(spec=LLMService)
+    mock_service.model = "qwen2.5-coder:1.5b"
+    mock_service.generate_sql_query = AsyncMock(
+        return_value="SELECT * FROM posts WHERE user_id = 1;"
+    )
+
+    app.dependency_overrides[get_llm_service] = lambda: mock_service
+    try:
+        response = await client.post(
+            "/llm/sql",
+            json={"query": "Show all posts for user 1"},
+            headers=headers,
+        )
+    finally:
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert response.status_code == status.HTTP_200_OK
+    data = response.json()
+    assert data["model"] == "qwen2.5-coder:1.5b"
+    assert data["sql"] == "SELECT * FROM posts WHERE user_id = 1;"
+    mock_service.generate_sql_query.assert_awaited_once_with(
+        user_query="Show all posts for user 1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_sql_endpoint_unauthorized(client: AsyncClient) -> None:
+    """Verifies unauthenticated POST /llm/sql is rejected with HTTP 401."""
+    response = await client.post(
+        "/llm/sql",
+        json={"query": "List all users"},
+    )
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
