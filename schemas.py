@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
@@ -153,3 +154,12 @@ class ReviewAnalysisResponse(BaseModel):
         max_length=500,
         description="Concise one-sentence summary of the review.",
     )
+
+
+# --- VECTOR SEARCH SCHEMAS ---
+
+
+class SemanticSearchResult(BaseModel):
+    id: int | str | UUID
+    score: float
+    payload: dict[str, object]

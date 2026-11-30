@@ -1,8 +1,17 @@
 from typing import Any
 
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import Distance, PointStruct, VectorParams
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    MatchValue,
+    PayloadSchemaType,
+    PointStruct,
+    VectorParams,
+)
 
+import schemas
 from config import settings
 
 
@@ -61,3 +70,51 @@ class VectorService:
             exact=True,
         )
         return int(result.count)
+
+    async def create_payload_index(
+        self,
+        collection_name: str,
+        field_name: str,
+        field_schema: PayloadSchemaType = PayloadSchemaType.KEYWORD,
+    ) -> None:
+        """Creates a payload index on a metadata field to accelerate filtered search."""
+        await self.client.create_payload_index(
+            collection_name=collection_name,
+            field_name=field_name,
+            field_schema=field_schema,
+            wait=True,
+        )
+
+    async def search_similar(
+        self,
+        collection_name: str,
+        query_vector: list[float],
+        limit: int = 3,
+        score_threshold: float | None = None,
+        metadata_filters: dict[str, str | int | bool] | None = None,
+    ) -> list[schemas.SemanticSearchResult]:
+        """Searches for top-K similar points with optional exact-match filters."""
+        query_filter: Filter | None = None
+        if metadata_filters:
+            conditions = [
+                FieldCondition(key=field, match=MatchValue(value=value))
+                for field, value in metadata_filters.items()
+            ]
+            query_filter = Filter(must=conditions)  # type: ignore[arg-type]
+
+        response = await self.client.query_points(
+            collection_name=collection_name,
+            query=query_vector,
+            query_filter=query_filter,
+            limit=limit,
+            score_threshold=score_threshold,
+            with_payload=True,
+        )
+        return [
+            schemas.SemanticSearchResult(
+                id=point.id,
+                score=float(point.score),
+                payload=dict(point.payload) if point.payload else {},
+            )
+            for point in response.points
+        ]

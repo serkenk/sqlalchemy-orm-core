@@ -1,7 +1,15 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from qdrant_client.models import Distance, PointStruct, VectorParams
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    MatchValue,
+    PayloadSchemaType,
+    PointStruct,
+    VectorParams,
+)
 
 from services.vector_service import VectorService
 
@@ -62,3 +70,88 @@ async def test_upsert_and_count_points() -> None:
         wait=True,
     )
     assert total == 2
+
+
+@pytest.mark.asyncio
+async def test_search_similar_returns_scored_results() -> None:
+    """Verifies search_similar calls query_points and maps ScoredPoints cleanly."""
+    mock_point = MagicMock()
+    mock_point.id = 3
+    mock_point.score = 0.875
+    mock_point.payload = {"title": "HNSW Indexing", "author": "Ahmet"}
+
+    mock_query_response = MagicMock()
+    mock_query_response.points = [mock_point]
+
+    mock_client = AsyncMock()
+    mock_client.query_points.return_value = mock_query_response
+
+    service = VectorService(client=mock_client)
+    results = await service.search_similar(
+        collection_name="tech_articles",
+        query_vector=[0.1, 0.2, 0.3],
+        limit=3,
+        score_threshold=0.5,
+    )
+
+    mock_client.query_points.assert_awaited_once_with(
+        collection_name="tech_articles",
+        query=[0.1, 0.2, 0.3],
+        query_filter=None,
+        limit=3,
+        score_threshold=0.5,
+        with_payload=True,
+    )
+    assert len(results) == 1
+    assert results[0].id == 3
+    assert results[0].score == 0.875
+    assert results[0].payload["author"] == "Ahmet"
+
+
+@pytest.mark.asyncio
+async def test_create_payload_index_calls_client() -> None:
+    """Verifies create_payload_index creates a keyword payload index."""
+    mock_client = AsyncMock()
+    service = VectorService(client=mock_client)
+
+    await service.create_payload_index(
+        collection_name="tech_articles",
+        field_name="author",
+    )
+
+    mock_client.create_payload_index.assert_awaited_once_with(
+        collection_name="tech_articles",
+        field_name="author",
+        field_schema=PayloadSchemaType.KEYWORD,
+        wait=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_search_similar_with_metadata_filters() -> None:
+    """Verifies metadata_filters builds a Qdrant Filter with FieldCondition."""
+    mock_query_response = MagicMock()
+    mock_query_response.points = []
+
+    mock_client = AsyncMock()
+    mock_client.query_points.return_value = mock_query_response
+
+    service = VectorService(client=mock_client)
+    await service.search_similar(
+        collection_name="tech_articles",
+        query_vector=[0.5, 0.5],
+        limit=2,
+        metadata_filters={"author": "Ahmet"},
+    )
+
+    expected_filter = Filter(
+        must=[FieldCondition(key="author", match=MatchValue(value="Ahmet"))]
+    )
+    mock_client.query_points.assert_awaited_once_with(
+        collection_name="tech_articles",
+        query=[0.5, 0.5],
+        query_filter=expected_filter,
+        limit=2,
+        score_threshold=None,
+        with_payload=True,
+    )
