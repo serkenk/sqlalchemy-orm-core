@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
@@ -123,4 +124,32 @@ class ExtractedInvoiceData(BaseModel):
     due_date: str = Field(
         ...,
         description="Payment due date in YYYY-MM-DD format, or 'UNKNOWN' if missing.",
+    )
+
+
+class ReviewAnalysisRequest(BaseModel):
+    review_text: str = Field(
+        ...,
+        min_length=10,
+        max_length=4000,
+        description="Customer product review text to analyze.",
+    )
+
+
+class ReviewAnalysisResponse(BaseModel):
+    sentiment: Literal["positive", "neutral", "negative"] = Field(
+        ...,
+        description="Overall sentiment classification of the product review.",
+    )
+    keywords: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=10,
+        description="Key topics, features, or entities mentioned in the review.",
+    )
+    summary: str = Field(
+        ...,
+        min_length=5,
+        max_length=500,
+        description="Concise one-sentence summary of the review.",
     )

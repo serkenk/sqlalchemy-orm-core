@@ -12,6 +12,7 @@ from main import app
 from security import create_access_token
 from services.llm_service import (
     INVOICE_EXTRACT_SYSTEM_PROMPT,
+    REVIEW_ANALYSIS_SYSTEM_PROMPT,
     SQL_GUARDRAIL_SYSTEM_PROMPT,
     LLMService,
 )
@@ -368,6 +369,143 @@ async def test_extract_invoice_endpoint_invalid_llm_output(
         response = await client.post(
             "/llm/extract-invoice",
             json={"email_text": "Malformed response trigger email text."},
+            headers=headers,
+        )
+    finally:
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert response.status_code == status.HTTP_502_BAD_GATEWAY
+
+
+@pytest.mark.asyncio
+async def test_analyze_product_review_success() -> None:
+    """Verifies analyze_product_review normalizes sentiment and returns valid schema."""
+    mock_choice = MagicMock()
+    mock_choice.message.content = (
+        '{"sentiment": "Positive ", '
+        '"keywords": ["battery life", "display", "fast charging"], '
+        '"summary": "Great battery life and bright display with fast charging."}'
+    )
+
+    mock_response = MagicMock()
+    mock_response.choices = [mock_choice]
+
+    mock_client = AsyncMock()
+    mock_client.chat.completions.create.return_value = mock_response
+
+    llm_service = LLMService(client=mock_client, model="qwen2.5-coder:1.5b")
+    sample_review = "Amazing phone! The battery life lasts two days and the display is super bright."  # noqa: E501
+    result = await llm_service.analyze_product_review(review_text=sample_review)
+
+    assert isinstance(result, schemas.ReviewAnalysisResponse)
+    assert result.sentiment == "positive"
+    assert result.keywords == ["battery life", "display", "fast charging"]
+    assert result.summary == "Great battery life and bright display with fast charging."
+    mock_client.chat.completions.create.assert_awaited_once_with(
+        model="qwen2.5-coder:1.5b",
+        messages=[
+            {"role": "system", "content": REVIEW_ANALYSIS_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": f"<review_text>\n{sample_review}\n</review_text>",
+            },
+        ],
+        temperature=0.0,
+        max_tokens=300,
+        response_format={"type": "json_object"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_analyze_product_review_invalid_sentiment() -> None:
+    """Verifies out-of-range sentiment literal raises ValueError."""
+    mock_choice = MagicMock()
+    mock_choice.message.content = (
+        '{"sentiment": "mixed", "keywords": ["price"], "summary": "Okay product."}'
+    )
+
+    mock_response = MagicMock()
+    mock_response.choices = [mock_choice]
+
+    mock_client = AsyncMock()
+    mock_client.chat.completions.create.return_value = mock_response
+
+    llm_service = LLMService(client=mock_client, model="qwen2.5-coder:1.5b")
+    with pytest.raises(ValueError, match="invalid JSON schema"):
+        await llm_service.analyze_product_review(
+            review_text="This product is okay for the price."
+        )
+
+
+@pytest.mark.asyncio
+async def test_analyze_review_endpoint_success(client: AsyncClient) -> None:
+    """Verifies authenticated POST /llm/analyze-review returns HTTP 200 JSON."""
+    reg_res = await client.post(
+        "/register",
+        json={
+            "username": "review_user",
+            "email": "review_user@example.com",
+            "password": "password123",
+        },
+    )
+    user_id = reg_res.json()["id"]
+    token = create_access_token(subject=user_id)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    mock_service = MagicMock(spec=LLMService)
+    mock_service.analyze_product_review = AsyncMock(
+        return_value=schemas.ReviewAnalysisResponse(
+            sentiment="negative",
+            keywords=["delivery", "packaging"],
+            summary="The package arrived damaged due to poor delivery handling.",
+        )
+    )
+
+    app.dependency_overrides[get_llm_service] = lambda: mock_service
+    try:
+        response = await client.post(
+            "/llm/analyze-review",
+            json={
+                "review_text": "Terrible delivery experience, the box was crushed upon arrival."  # noqa: E501
+            },
+            headers=headers,
+        )
+    finally:
+        app.dependency_overrides.pop(get_llm_service, None)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == {
+        "sentiment": "negative",
+        "keywords": ["delivery", "packaging"],
+        "summary": "The package arrived damaged due to poor delivery handling.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_analyze_review_endpoint_invalid_output(client: AsyncClient) -> None:
+    """Verifies schema validation failure from LLM maps to HTTP 502 Bad Gateway."""
+    reg_res = await client.post(
+        "/register",
+        json={
+            "username": "review_err_user",
+            "email": "review_err@example.com",
+            "password": "password123",
+        },
+    )
+    user_id = reg_res.json()["id"]
+    token = create_access_token(subject=user_id)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    mock_service = MagicMock(spec=LLMService)
+    mock_service.analyze_product_review = AsyncMock(
+        side_effect=ValueError("LLM returned invalid JSON schema for review analysis.")
+    )
+
+    app.dependency_overrides[get_llm_service] = lambda: mock_service
+    try:
+        response = await client.post(
+            "/llm/analyze-review",
+            json={"review_text": "Trigger invalid schema output from LLM service."},
             headers=headers,
         )
     finally:

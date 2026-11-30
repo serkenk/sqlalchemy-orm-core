@@ -88,3 +88,28 @@ async def extract_invoice_endpoint(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
         ) from exc
+
+
+@router.post(
+    "/analyze-review",
+    response_model=schemas.ReviewAnalysisResponse,
+    dependencies=[Depends(RateLimiter(times=5, seconds=60))],
+)
+async def analyze_review_endpoint(
+    request: schemas.ReviewAnalysisRequest,
+    current_user: CurrentUser,
+    llm_service: LLMServiceDep,
+) -> schemas.ReviewAnalysisResponse:
+    """Analyzes a product review into sentiment, keywords, and summary."""
+    try:
+        return await llm_service.analyze_product_review(review_text=request.review_text)
+    except (APIConnectionError, APIStatusError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="LLM service is currently unavailable.",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
