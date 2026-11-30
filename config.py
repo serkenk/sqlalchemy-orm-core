@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     OLLAMA_MODEL: str = "qwen2.5-coder:1.5b"
     OLLAMA_EMBEDDING_MODEL: str = "nomic-embed-text"
 
+    # Qdrant Vector Database Configuration
+    QDRANT_URL: str = "http://localhost:6333"
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

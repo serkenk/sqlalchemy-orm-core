@@ -41,7 +41,18 @@ services:
     volumes:
       - ollama_data:/root/.ollama
 
-  # 4. FastAPI Uygulamamız (Web API)
+  # 4. Vektör Veritabanı Servisi (Qdrant)
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: notes_qdrant
+    restart: always
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  # 5. FastAPI Uygulamamız (Web API)
   web:
     build: .
     container_name: notes_api
@@ -52,6 +63,7 @@ services:
       - .env
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
+      - QDRANT_URL=http://qdrant:6333
     depends_on:
       db:
         condition: service_healthy
@@ -59,7 +71,10 @@ services:
         condition: service_healthy
       ollama:
         condition: service_started
+      qdrant:
+        condition: service_started
 
 volumes:
   postgres_data:
   ollama_data:
+  qdrant_data:

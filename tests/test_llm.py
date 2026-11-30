@@ -201,7 +201,9 @@ async def test_generate_sql_query_guardrails() -> None:
             {"role": "system", "content": SQL_GUARDRAIL_SYSTEM_PROMPT},
             {
                 "role": "user",
-                "content": "<user_query>\nGet all user IDs and usernames\n</user_query>",  # noqa: E501
+                "content": (
+                    "<user_query>\nGet all user IDs and usernames\n</user_query>"
+                ),
             },
         ],
         temperature=0.1,
@@ -302,7 +304,7 @@ async def test_extract_invoice_data_invalid_json() -> None:
     """Verifies malformed LLM JSON output raises ValueError."""
     mock_choice = MagicMock()
     mock_choice.message.content = (
-        '{"sender_name": "Acme", "invoice_amount": "not_a_num"}'  # noqa: E501
+        '{"sender_name": "Acme", "invoice_amount": "not_a_num"}'
     )
 
     mock_response = MagicMock()
@@ -347,7 +349,9 @@ async def test_extract_invoice_endpoint_success(client: AsyncClient) -> None:
         response = await client.post(
             "/llm/extract-invoice",
             json={
-                "email_text": "Dear customer, AWS Billing total is $120.50 due 2026-12-20."  # noqa: E501
+                "email_text": (
+                    "Dear customer, AWS Billing total is $120.50 due 2026-12-20."
+                )
             },
             headers=headers,
         )
@@ -417,7 +421,10 @@ async def test_analyze_product_review_success() -> None:
     mock_client.chat.completions.create.return_value = mock_response
 
     llm_service = LLMService(client=mock_client, model="qwen2.5-coder:1.5b")
-    sample_review = "Amazing phone! The battery life lasts two days and the display is super bright."  # noqa: E501
+    sample_review = (
+        "Amazing phone! The battery life lasts two days and the display "
+        "is super bright."
+    )
     result = await llm_service.analyze_product_review(review_text=sample_review)
 
     assert isinstance(result, schemas.ReviewAnalysisResponse)
@@ -489,7 +496,9 @@ async def test_analyze_review_endpoint_success(client: AsyncClient) -> None:
         response = await client.post(
             "/llm/analyze-review",
             json={
-                "review_text": "Terrible delivery experience, the box was crushed upon arrival."  # noqa: E501
+                "review_text": (
+                    "Terrible delivery experience, the box was crushed upon arrival."
+                )
             },
             headers=headers,
         )
