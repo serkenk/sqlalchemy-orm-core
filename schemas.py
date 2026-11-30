@@ -163,3 +163,19 @@ class SemanticSearchResult(BaseModel):
     id: int | str | UUID
     score: float
     payload: dict[str, object]
+
+
+# --- RAG DOCUMENT SCHEMAS ---
+
+
+class ParsedDocumentPage(BaseModel):
+    source: str
+    page_number: int = Field(..., ge=1)
+    content: str
+
+
+class DocumentChunk(BaseModel):
+    source: str
+    page_number: int = Field(..., ge=1)
+    chunk_index: int = Field(..., ge=0)
+    content: str
