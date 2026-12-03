@@ -179,3 +179,31 @@ class DocumentChunk(BaseModel):
     page_number: int = Field(..., ge=1)
     chunk_index: int = Field(..., ge=0)
     content: str
+
+
+# --- RAG PIPELINE SCHEMAS ---
+
+
+class RAGIngestResponse(BaseModel):
+    collection_name: str
+    source: str
+    chunks_indexed: int = Field(..., ge=0)
+
+
+class RAGQueryRequest(BaseModel):
+    question: str = Field(..., min_length=3, max_length=1000)
+    collection_name: str = Field(default="rag_documents", min_length=1, max_length=100)
+    top_k: int = Field(default=3, ge=1, le=10)
+    score_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class RAGGroundedOutput(BaseModel):
+    answer: str = Field(..., min_length=1)
+    cited_indices: list[int] = Field(default_factory=list)
+
+
+class RAGQueryResponse(BaseModel):
+    question: str
+    answer: str
+    sources: list[SemanticSearchResult]
+    cited_sources: list[SemanticSearchResult] = Field(default_factory=list)

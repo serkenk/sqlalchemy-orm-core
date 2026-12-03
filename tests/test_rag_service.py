@@ -1,0 +1,232 @@
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+import schemas
+from services.document_parser import DocumentParserService
+from services.llm_service import LLMService
+from services.rag_service import (
+    NO_CONTEXT_ANSWER,
+    RAG_SYSTEM_PROMPT,
+    RAGService,
+)
+from services.text_chunker import TextChunkerService
+from services.vector_service import VectorService
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_success() -> None:
+    """Verifies document bytes are parsed, chunked, embedded, and upserted to Qdrant."""
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.create_embedding = AsyncMock(
+        side_effect=[
+            [0.1, 0.2, 0.3],
+            [0.4, 0.5, 0.6],
+        ]
+    )
+
+    mock_vector = MagicMock(spec=VectorService)
+    mock_vector.ensure_collection = AsyncMock(return_value=True)
+    mock_vector.upsert_documents = AsyncMock()
+
+    rag_service = RAGService(
+        parser_service=DocumentParserService(),
+        chunker_service=TextChunkerService(chunk_size=55, chunk_overlap=10),
+        llm_service=mock_llm,
+        vector_service=mock_vector,
+    )
+
+    raw_bytes = (
+        b"First section explains FastAPI async architecture.\n\n"
+        b"Second section covers Qdrant vector search."
+    )
+    response = await rag_service.ingest_document(
+        file_bytes=raw_bytes,
+        filename="guide.md",
+        collection_name="test_rag",
+    )
+
+    assert response.collection_name == "test_rag"
+    assert response.source == "guide.md"
+    assert response.chunks_indexed == 2
+
+    mock_vector.ensure_collection.assert_awaited_once_with(collection_name="test_rag")
+    assert mock_llm.create_embedding.await_count == 2
+    mock_vector.upsert_documents.assert_awaited_once()
+
+    upsert_kwargs = mock_vector.upsert_documents.call_args.kwargs
+    assert upsert_kwargs["collection_name"] == "test_rag"
+    points = upsert_kwargs["points"]
+    assert len(points) == 2
+    assert points[0].vector == [0.1, 0.2, 0.3]
+    assert points[0].payload["source"] == "guide.md"
+    assert points[0].payload["page_number"] == 1
+    assert points[0].payload["chunk_index"] == 0
+    assert "FastAPI async architecture" in points[0].payload["content"]
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_empty_content_skips_vector_operations() -> None:
+    """Verifies blank files return 0 chunks without calling embedding or Qdrant."""
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.create_embedding = AsyncMock()
+
+    mock_vector = MagicMock(spec=VectorService)
+    mock_vector.ensure_collection = AsyncMock()
+    mock_vector.upsert_documents = AsyncMock()
+
+    rag_service = RAGService(
+        llm_service=mock_llm,
+        vector_service=mock_vector,
+    )
+
+    response = await rag_service.ingest_document(
+        file_bytes=b"   \n\t  ",
+        filename="blank.txt",
+        collection_name="test_rag",
+    )
+
+    assert response.chunks_indexed == 0
+    mock_vector.ensure_collection.assert_not_awaited()
+    mock_llm.create_embedding.assert_not_awaited()
+    mock_vector.upsert_documents.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ask_question_short_circuits_when_no_context_found() -> None:
+    """Verifies LLM generation is skipped if Qdrant returns no matching chunks."""
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.create_embedding = AsyncMock(return_value=[0.1, 0.2, 0.3])
+    mock_llm.generate_completion = AsyncMock()
+
+    mock_vector = MagicMock(spec=VectorService)
+    mock_vector.search_similar = AsyncMock(return_value=[])
+
+    rag_service = RAGService(
+        llm_service=mock_llm,
+        vector_service=mock_vector,
+    )
+
+    result = await rag_service.ask_question(
+        question="What is the company vacation policy?",
+        collection_name="test_rag",
+        top_k=3,
+        score_threshold=0.6,
+    )
+
+    assert result.question == "What is the company vacation policy?"
+    assert result.answer == NO_CONTEXT_ANSWER
+    assert result.sources == []
+    mock_vector.search_similar.assert_awaited_once_with(
+        collection_name="test_rag",
+        query_vector=[0.1, 0.2, 0.3],
+        limit=3,
+        score_threshold=0.6,
+    )
+    mock_llm.generate_completion.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ask_question_injects_context_and_returns_grounded_answer() -> None:
+    """Verifies retrieved chunks are formatted into XML context tags for the LLM."""
+    search_hits = [
+        schemas.SemanticSearchResult(
+            id="point-1",
+            score=0.89,
+            payload={
+                "source": "handbook.pdf",
+                "page_number": 4,
+                "chunk_index": 0,
+                "content": "Employees receive 20 days of paid annual leave.",
+            },
+        ),
+        schemas.SemanticSearchResult(
+            id="point-2",
+            score=0.76,
+            payload={
+                "source": "handbook.pdf",
+                "page_number": 5,
+                "chunk_index": 1,
+                "content": "Unused leave can carry over up to 5 days.",
+            },
+        ),
+    ]
+
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.create_embedding = AsyncMock(return_value=[0.5, 0.6, 0.7])
+    mock_llm.generate_completion = AsyncMock(
+        return_value=(
+            '{"answer": "Employees receive 20 days of paid annual leave [1].", '
+            '"cited_indices": [1, 99]}'
+        )
+    )
+
+    mock_vector = MagicMock(spec=VectorService)
+    mock_vector.search_similar = AsyncMock(return_value=search_hits)
+
+    rag_service = RAGService(
+        llm_service=mock_llm,
+        vector_service=mock_vector,
+    )
+
+    result = await rag_service.ask_question(
+        question="How many days of annual leave do employees get?",
+        collection_name="hr_docs",
+    )
+
+    assert result.answer == "Employees receive 20 days of paid annual leave [1]."
+    assert len(result.sources) == 2
+    assert len(result.cited_sources) == 1
+    assert result.cited_sources[0].id == "point-1"
+
+    gen_kwargs = mock_llm.generate_completion.call_args.kwargs
+    assert gen_kwargs["system_prompt"] == RAG_SYSTEM_PROMPT
+    assert gen_kwargs["temperature"] == 0.0
+    assert gen_kwargs["max_tokens"] == 500
+    assert gen_kwargs["response_format"] == {"type": "json_object"}
+    assert "[1] (Source: handbook.pdf, Page: 4, Chunk: 0)" in gen_kwargs["prompt"]
+    assert "Employees receive 20 days of paid annual leave." in gen_kwargs["prompt"]
+    assert (
+        "<question>\nHow many days of annual leave do employees get?\n</question>"
+        in gen_kwargs["prompt"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_ask_question_fallback_on_malformed_json() -> None:
+    """Verifies non-JSON LLM output falls back safely and retains all sources."""
+    search_hits = [
+        schemas.SemanticSearchResult(
+            id="point-1",
+            score=0.85,
+            payload={
+                "source": "policy.md",
+                "page_number": 1,
+                "chunk_index": 0,
+                "content": "Deployment freezes occur every Friday.",
+            },
+        )
+    ]
+
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.create_embedding = AsyncMock(return_value=[0.2, 0.3])
+    mock_llm.generate_completion = AsyncMock(
+        return_value="Deployment freezes occur every Friday."
+    )
+
+    mock_vector = MagicMock(spec=VectorService)
+    mock_vector.search_similar = AsyncMock(return_value=search_hits)
+
+    rag_service = RAGService(
+        llm_service=mock_llm,
+        vector_service=mock_vector,
+    )
+
+    result = await rag_service.ask_question(
+        question="When do deployment freezes happen?",
+        collection_name="ops_docs",
+    )
+
+    assert result.answer == "Deployment freezes occur every Friday."
+    assert result.sources == search_hits
+    assert result.cited_sources == search_hits
