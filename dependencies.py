@@ -12,6 +12,7 @@ from database import get_db
 from repositories.user_repository import UserRepository
 from security import decode_access_token, oauth2_scheme
 from services.llm_service import LLMService
+from services.rag_service import RAGService
 
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 
@@ -99,3 +100,11 @@ def get_llm_service() -> LLMService:
 
 
 LLMServiceDep = Annotated[LLMService, Depends(get_llm_service)]
+
+
+def get_rag_service() -> RAGService:
+    """Provides a RAGService instance configured with default pipeline components."""
+    return RAGService()
+
+
+RAGServiceDep = Annotated[RAGService, Depends(get_rag_service)]
