@@ -70,6 +70,7 @@ async def ask_rag_endpoint(
             collection_name=request.collection_name,
             top_k=request.top_k,
             score_threshold=request.score_threshold,
+            use_hybrid=request.use_hybrid,
         )
     except (APIConnectionError, APIStatusError, Exception) as exc:
         raise HTTPException(

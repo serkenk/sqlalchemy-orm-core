@@ -5,6 +5,7 @@ from qdrant_client.models import PointStruct
 
 import schemas
 from services.document_parser import DocumentParserService
+from services.hybrid_search import BM25Retriever, reciprocal_rank_fusion
 from services.llm_service import LLMService
 from services.text_chunker import TextChunkerService
 from services.vector_service import VectorService
@@ -29,8 +30,8 @@ RAG_SYSTEM_PROMPT = (
 
 
 class RAGService:
-    """Orchestrates end-to-end Naive RAG ingestion
-    and retrieval-augmented generation."""
+    """Orchestrates end-to-end RAG ingestion
+    and hybrid retrieval-augmented generation."""
 
     def __init__(
         self,
@@ -38,11 +39,13 @@ class RAGService:
         chunker_service: TextChunkerService | None = None,
         llm_service: LLMService | None = None,
         vector_service: VectorService | None = None,
+        bm25_retriever: BM25Retriever | None = None,
     ) -> None:
         self.parser = parser_service or DocumentParserService()
         self.chunker = chunker_service or TextChunkerService()
         self.llm = llm_service or LLMService()
         self.vector = vector_service or VectorService()
+        self.bm25 = bm25_retriever or BM25Retriever()
 
     async def ingest_document(
         self,
@@ -96,22 +99,41 @@ class RAGService:
         collection_name: str = "rag_documents",
         top_k: int = 3,
         score_threshold: float = 0.5,
+        use_hybrid: bool = True,
     ) -> schemas.RAGQueryResponse:
-        """Retrieves relevant chunks from Qdrant and generates a grounded answer."""
+        """Retrieves relevant chunks via Dense or Hybrid RRF search and answers."""
         query_vector = await self.llm.create_embedding(question)
-        results = await self.vector.search_similar(
+        search_limit = max(top_k * 3, 10) if use_hybrid else top_k
+
+        dense_results = await self.vector.search_similar(
             collection_name=collection_name,
             query_vector=query_vector,
-            limit=top_k,
+            limit=search_limit,
             score_threshold=score_threshold,
         )
 
-        if not results:
+        if not dense_results:
             return schemas.RAGQueryResponse(
                 question=question,
                 answer=NO_CONTEXT_ANSWER,
                 sources=[],
             )
+
+        if use_hybrid:
+            bm25_results = self.bm25.search(
+                query=question,
+                documents=dense_results,
+                limit=search_limit,
+            )
+            if bm25_results:
+                results = reciprocal_rank_fusion(
+                    [dense_results, bm25_results],
+                    limit=top_k,
+                )
+            else:
+                results = dense_results[:top_k]
+        else:
+            results = dense_results
 
         context_blocks: list[str] = []
         for idx, item in enumerate(results, start=1):

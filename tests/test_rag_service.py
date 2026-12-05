@@ -120,7 +120,7 @@ async def test_ask_question_short_circuits_when_no_context_found() -> None:
     mock_vector.search_similar.assert_awaited_once_with(
         collection_name="test_rag",
         query_vector=[0.1, 0.2, 0.3],
-        limit=3,
+        limit=10,
         score_threshold=0.6,
     )
     mock_llm.generate_completion.assert_not_awaited()
@@ -225,8 +225,68 @@ async def test_ask_question_fallback_on_malformed_json() -> None:
     result = await rag_service.ask_question(
         question="When do deployment freezes happen?",
         collection_name="ops_docs",
+        use_hybrid=False,
     )
 
     assert result.answer == "Deployment freezes occur every Friday."
     assert result.sources == search_hits
     assert result.cited_sources == search_hits
+
+
+@pytest.mark.asyncio
+async def test_ask_question_hybrid_rrf_boosts_exact_keyword_match() -> None:
+    """Verifies Hybrid Search + RRF promotes exact SKU matches over dense-only hits."""
+    dense_hits = [
+        schemas.SemanticSearchResult(
+            id="chunk-generic-1",
+            score=0.91,
+            payload={
+                "source": "catalog.pdf",
+                "page_number": 1,
+                "chunk_index": 0,
+                "content": "Power supply specifications for standard server racks.",
+            },
+        ),
+        schemas.SemanticSearchResult(
+            id="chunk-generic-2",
+            score=0.88,
+            payload={
+                "source": "catalog.pdf",
+                "page_number": 2,
+                "chunk_index": 1,
+                "content": "General power supply installation and safety guidelines.",
+            },
+        ),
+        schemas.SemanticSearchResult(
+            id="chunk-sku-target",
+            score=0.84,
+            payload={
+                "source": "catalog.pdf",
+                "page_number": 3,
+                "chunk_index": 2,
+                "content": "Model SKU-94821 power supply"
+                "delivers 1200W Platinum efficiency.",
+            },
+        ),
+    ]
+
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.create_embedding = AsyncMock(return_value=[0.3, 0.4, 0.5])
+    mock_llm.generate_completion = AsyncMock(
+        return_value='{"answer": "SKU-94821 delivers 1200W [1].", "cited_indices": [1]}'
+    )
+
+    mock_vector = MagicMock(spec=VectorService)
+    mock_vector.search_similar = AsyncMock(return_value=dense_hits)
+
+    rag_service = RAGService(llm_service=mock_llm, vector_service=mock_vector)
+    result = await rag_service.ask_question(
+        question="What is the wattage of SKU-94821?",
+        collection_name="catalog_docs",
+        top_k=2,
+        use_hybrid=True,
+    )
+
+    assert len(result.sources) == 2
+    assert result.sources[0].id == "chunk-sku-target"
+    assert result.cited_sources[0].id == "chunk-sku-target"
