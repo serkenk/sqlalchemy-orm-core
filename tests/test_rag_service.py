@@ -120,7 +120,7 @@ async def test_ask_question_short_circuits_when_no_context_found() -> None:
     mock_vector.search_similar.assert_awaited_once_with(
         collection_name="test_rag",
         query_vector=[0.1, 0.2, 0.3],
-        limit=10,
+        limit=15,
         score_threshold=0.6,
     )
     mock_llm.generate_completion.assert_not_awaited()
@@ -172,6 +172,7 @@ async def test_ask_question_injects_context_and_returns_grounded_answer() -> Non
     result = await rag_service.ask_question(
         question="How many days of annual leave do employees get?",
         collection_name="hr_docs",
+        use_reranker=False,
     )
 
     assert result.answer == "Employees receive 20 days of paid annual leave [1]."
@@ -226,6 +227,7 @@ async def test_ask_question_fallback_on_malformed_json() -> None:
         question="When do deployment freezes happen?",
         collection_name="ops_docs",
         use_hybrid=False,
+        use_reranker=False,
     )
 
     assert result.answer == "Deployment freezes occur every Friday."
@@ -285,8 +287,81 @@ async def test_ask_question_hybrid_rrf_boosts_exact_keyword_match() -> None:
         collection_name="catalog_docs",
         top_k=2,
         use_hybrid=True,
+        use_reranker=False,
     )
 
     assert len(result.sources) == 2
     assert result.sources[0].id == "chunk-sku-target"
     assert result.cited_sources[0].id == "chunk-sku-target"
+
+
+@pytest.mark.asyncio
+async def test_ask_question_reranker_reorders_and_trims_candidates() -> None:
+    """Verifies RerankerService reorders hybrid candidates and selects top_k."""
+    candidate_1 = schemas.SemanticSearchResult(
+        id="chunk-1",
+        score=0.88,
+        payload={
+            "source": "guide.md",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": "General overview of database backups.",
+        },
+    )
+    candidate_2 = schemas.SemanticSearchResult(
+        id="chunk-2",
+        score=0.81,
+        payload={
+            "source": "guide.md",
+            "page_number": 2,
+            "chunk_index": 1,
+            "content": "WAL archiving runs every 15 minutes to S3.",
+        },
+    )
+
+    reranked_top = [
+        schemas.SemanticSearchResult(
+            id="chunk-2",
+            score=0.985,
+            payload=candidate_2.payload,
+        )
+    ]
+
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.create_embedding = AsyncMock(return_value=[0.1, 0.2])
+    mock_llm.generate_completion = AsyncMock(
+        return_value=(
+            '{"answer": "WAL archiving runs every 15 minutes [1].", '
+            '"cited_indices": [1]}'
+        )
+    )
+
+    mock_vector = MagicMock(spec=VectorService)
+    mock_vector.search_similar = AsyncMock(return_value=[candidate_1, candidate_2])
+
+    mock_reranker = MagicMock()
+    mock_reranker.rerank = AsyncMock(return_value=reranked_top)
+
+    rag_service = RAGService(
+        llm_service=mock_llm,
+        vector_service=mock_vector,
+        reranker_service=mock_reranker,
+    )
+
+    result = await rag_service.ask_question(
+        question="How frequently does WAL archiving run?",
+        collection_name="ops_docs",
+        top_k=1,
+        use_hybrid=False,
+        use_reranker=True,
+    )
+
+    mock_reranker.rerank.assert_awaited_once_with(
+        query="How frequently does WAL archiving run?",
+        documents=[candidate_1, candidate_2],
+        top_k=1,
+    )
+    assert len(result.sources) == 1
+    assert result.sources[0].id == "chunk-2"
+    assert result.sources[0].score == 0.985
+    assert result.cited_sources[0].id == "chunk-2"

@@ -7,6 +7,7 @@ import schemas
 from services.document_parser import DocumentParserService
 from services.hybrid_search import BM25Retriever, reciprocal_rank_fusion
 from services.llm_service import LLMService
+from services.reranker_service import RerankerService
 from services.text_chunker import TextChunkerService
 from services.vector_service import VectorService
 
@@ -40,12 +41,14 @@ class RAGService:
         llm_service: LLMService | None = None,
         vector_service: VectorService | None = None,
         bm25_retriever: BM25Retriever | None = None,
+        reranker_service: RerankerService | None = None,
     ) -> None:
         self.parser = parser_service or DocumentParserService()
         self.chunker = chunker_service or TextChunkerService()
         self.llm = llm_service or LLMService()
         self.vector = vector_service or VectorService()
         self.bm25 = bm25_retriever or BM25Retriever()
+        self.reranker = reranker_service or RerankerService()
 
     async def ingest_document(
         self,
@@ -100,10 +103,13 @@ class RAGService:
         top_k: int = 3,
         score_threshold: float = 0.5,
         use_hybrid: bool = True,
+        use_reranker: bool = True,
     ) -> schemas.RAGQueryResponse:
-        """Retrieves relevant chunks via Dense or Hybrid RRF search and answers."""
+        """Retrieves candidate chunks via Dense/Hybrid search,
+        optionally reranks, and answers."""
         query_vector = await self.llm.create_embedding(question)
-        search_limit = max(top_k * 3, 10) if use_hybrid else top_k
+        expand_candidates = use_hybrid or use_reranker
+        search_limit = max(top_k * 5, 15) if expand_candidates else top_k
 
         dense_results = await self.vector.search_similar(
             collection_name=collection_name,
@@ -126,14 +132,23 @@ class RAGService:
                 limit=search_limit,
             )
             if bm25_results:
-                results = reciprocal_rank_fusion(
+                candidates = reciprocal_rank_fusion(
                     [dense_results, bm25_results],
-                    limit=top_k,
+                    limit=search_limit,
                 )
             else:
-                results = dense_results[:top_k]
+                candidates = dense_results
         else:
-            results = dense_results
+            candidates = dense_results
+
+        if use_reranker:
+            results = await self.reranker.rerank(
+                query=question,
+                documents=candidates,
+                top_k=top_k,
+            )
+        else:
+            results = candidates[:top_k]
 
         context_blocks: list[str] = []
         for idx, item in enumerate(results, start=1):

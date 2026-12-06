@@ -189,6 +189,7 @@ async def test_ask_rag_success(
         top_k=3,
         score_threshold=0.6,
         use_hybrid=True,
+        use_reranker=True,
     )
 
 

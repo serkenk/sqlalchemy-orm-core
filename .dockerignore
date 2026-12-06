@@ -13,3 +13,4 @@ env
 htmlcov
 PROJECT_SNAPSHOT.txt
 export_project.py
+.flashrank_cache/
