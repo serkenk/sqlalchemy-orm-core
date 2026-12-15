@@ -39,8 +39,72 @@ class UserCreate(UserBase):
 class UserResponse(UserBase):
     id: int
     is_active: bool
+    organization_id: int | None = None
     created_at: datetime
     posts: list[PostResponse] = []
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# --- MULTI-TENANT ENTERPRISE SCHEMAS ---
+
+
+class OrganizationCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    slug: str = Field(..., min_length=2, max_length=120, pattern=r"^[a-z0-9-]+$")
+
+
+class OrganizationResponse(OrganizationCreate):
+    id: int
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+DocumentStatusType = Literal["PROCESSING", "READY", "FAILED"]
+
+
+class DocumentRecordResponse(BaseModel):
+    id: int
+    organization_id: int
+    uploaded_by: int | None
+    filename: str
+    content_type: str
+    collection_name: str
+    status: DocumentStatusType
+    chunk_count: int
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+MessageRoleType = Literal["user", "assistant", "system"]
+
+
+class MessageResponse(BaseModel):
+    id: int
+    conversation_id: int
+    role: MessageRoleType
+    content: str
+    citations_json: str | None = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ConversationCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+
+
+class ConversationResponse(BaseModel):
+    id: int
+    organization_id: int
+    user_id: int
+    title: str
+    created_at: datetime
+    messages: list[MessageResponse] = []
 
     model_config = ConfigDict(from_attributes=True)
 

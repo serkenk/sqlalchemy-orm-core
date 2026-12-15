@@ -24,6 +24,10 @@ target_metadata = Base.metadata
 
 # 2. DATABASE_URL tanımını dinamik alma (Docker ortamındaki db:5432 adresini okur)
 DATABASE_URL = os.getenv("DATABASE_URL", settings.DATABASE_URL)
+if "@db:" in DATABASE_URL or "@db/" in DATABASE_URL:
+    DATABASE_URL = DATABASE_URL.replace("@db:", "@localhost:").replace(
+        "@db/", "@localhost/"
+    )
 print(f"--- ALEMBIC CONNECTING TO: {DATABASE_URL} ---")
 config.set_main_option("sqlalchemy.url", DATABASE_URL)
 
