@@ -365,3 +365,68 @@ async def test_ask_question_reranker_reorders_and_trims_candidates() -> None:
     assert result.sources[0].id == "chunk-2"
     assert result.sources[0].score == 0.985
     assert result.cited_sources[0].id == "chunk-2"
+
+
+@pytest.mark.asyncio
+async def test_ask_question_hyde_embeds_hypothetical_doc_but_keeps_original_query() -> (
+    None
+):
+    """Verifies HyDE embeds hypothetical text while preserving original query."""
+    hit = schemas.SemanticSearchResult(
+        id="chunk-wal",
+        score=0.92,
+        payload={
+            "source": "handbook.md",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": "WAL archiving runs every 15 minutes.",
+        },
+    )
+
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.generate_hypothetical_document = AsyncMock(
+        return_value="PostgreSQL WAL archiving runs continuously every 15 minutes."
+    )
+    mock_llm.create_embedding = AsyncMock(return_value=[0.7, 0.8, 0.9])
+    mock_llm.generate_completion = AsyncMock(
+        return_value=(
+            '{"answer": "WAL archiving runs every 15 minutes [1].", '
+            '"cited_indices": [1]}'
+        )
+    )
+
+    mock_vector = MagicMock(spec=VectorService)
+    mock_vector.search_similar = AsyncMock(return_value=[hit])
+
+    mock_reranker = MagicMock()
+    mock_reranker.rerank = AsyncMock(return_value=[hit])
+
+    rag_service = RAGService(
+        llm_service=mock_llm,
+        vector_service=mock_vector,
+        reranker_service=mock_reranker,
+    )
+
+    result = await rag_service.ask_question(
+        question="wal backup frequency?",
+        collection_name="ops_docs",
+        top_k=1,
+        use_hybrid=False,
+        use_reranker=True,
+        use_hyde=True,
+    )
+
+    mock_llm.generate_hypothetical_document.assert_awaited_once_with(
+        "wal backup frequency?"
+    )
+    mock_llm.create_embedding.assert_awaited_once_with(
+        "PostgreSQL WAL archiving runs continuously every 15 minutes."
+    )
+    mock_reranker.rerank.assert_awaited_once_with(
+        query="wal backup frequency?",
+        documents=[hit],
+        top_k=1,
+    )
+    gen_prompt = mock_llm.generate_completion.call_args.kwargs["prompt"]
+    assert "<question>\nwal backup frequency?\n</question>" in gen_prompt
+    assert result.answer == "WAL archiving runs every 15 minutes [1]."

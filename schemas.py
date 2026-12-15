@@ -197,6 +197,7 @@ class RAGQueryRequest(BaseModel):
     score_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     use_hybrid: bool = Field(default=True)
     use_reranker: bool = Field(default=True)
+    use_hyde: bool = Field(default=False)
 
 
 class RAGGroundedOutput(BaseModel):

@@ -104,10 +104,16 @@ class RAGService:
         score_threshold: float = 0.5,
         use_hybrid: bool = True,
         use_reranker: bool = True,
+        use_hyde: bool = False,
     ) -> schemas.RAGQueryResponse:
         """Retrieves candidate chunks via Dense/Hybrid search,
         optionally reranks, and answers."""
-        query_vector = await self.llm.create_embedding(question)
+        embedding_input = (
+            await self.llm.generate_hypothetical_document(question)
+            if use_hyde
+            else question
+        )
+        query_vector = await self.llm.create_embedding(embedding_input)
         expand_candidates = use_hybrid or use_reranker
         search_limit = max(top_k * 5, 15) if expand_candidates else top_k
 

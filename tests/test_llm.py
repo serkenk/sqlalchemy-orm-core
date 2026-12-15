@@ -11,6 +11,7 @@ from dependencies import get_llm_service
 from main import app
 from security import create_access_token
 from services.llm_service import (
+    HYDE_SYSTEM_PROMPT,
     INVOICE_EXTRACT_SYSTEM_PROMPT,
     REVIEW_ANALYSIS_SYSTEM_PROMPT,
     SQL_GUARDRAIL_SYSTEM_PROMPT,
@@ -58,6 +59,49 @@ async def test_llm_service_ollama_default_config() -> None:
     assert service.model == "qwen2.5-coder:1.5b"
     assert service.embedding_model == "nomic-embed-text"
     assert service.base_url == "http://localhost:11434/v1"
+
+
+@pytest.mark.asyncio
+async def test_generate_hypothetical_document_success_and_fallback() -> None:
+    """Verifies HyDE generates a hypothetical passage and falls back on blank output."""
+    mock_choice = MagicMock()
+    mock_choice.message.content = (
+        "Automated WAL archiving captures database changes every 15 minutes."
+    )
+
+    mock_response = MagicMock()
+    mock_response.choices = [mock_choice]
+
+    mock_client = AsyncMock()
+    mock_client.chat.completions.create.return_value = mock_response
+
+    llm_service = LLMService(client=mock_client, model="qwen2.5-coder:1.5b")
+    passage = await llm_service.generate_hypothetical_document(
+        user_query="backups broken what do?"
+    )
+
+    assert (
+        passage == "Automated WAL archiving captures database changes every 15 minutes."
+    )
+    mock_client.chat.completions.create.assert_awaited_once_with(
+        model="qwen2.5-coder:1.5b",
+        messages=[
+            {"role": "system", "content": HYDE_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": "<user_query>\nbackups broken what do?\n</user_query>",
+            },
+        ],
+        temperature=0.3,
+        max_tokens=200,
+    )
+
+    # Empty LLM output fallback verification
+    mock_choice.message.content = "   "
+    fallback_passage = await llm_service.generate_hypothetical_document(
+        user_query="backups broken what do?"
+    )
+    assert fallback_passage == "backups broken what do?"
 
 
 @pytest.mark.asyncio
