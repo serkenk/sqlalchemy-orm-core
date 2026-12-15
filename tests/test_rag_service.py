@@ -1,6 +1,7 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from qdrant_client.models import PayloadSchemaType
 
 import schemas
 from services.document_parser import DocumentParserService
@@ -16,7 +17,7 @@ from services.vector_service import VectorService
 
 @pytest.mark.asyncio
 async def test_ingest_document_success() -> None:
-    """Verifies document bytes are parsed, chunked, embedded, and upserted to Qdrant."""
+    """Verifies tenant-scoped chunks are embedded, indexed, and upserted to Qdrant."""
     mock_llm = MagicMock(spec=LLMService)
     mock_llm.create_embedding = AsyncMock(
         side_effect=[
@@ -27,6 +28,7 @@ async def test_ingest_document_success() -> None:
 
     mock_vector = MagicMock(spec=VectorService)
     mock_vector.ensure_collection = AsyncMock(return_value=True)
+    mock_vector.create_payload_index = AsyncMock()
     mock_vector.upsert_documents = AsyncMock()
 
     rag_service = RAGService(
@@ -43,6 +45,8 @@ async def test_ingest_document_success() -> None:
     response = await rag_service.ingest_document(
         file_bytes=raw_bytes,
         filename="guide.md",
+        organization_id=1,
+        document_id=42,
         collection_name="test_rag",
     )
 
@@ -51,6 +55,11 @@ async def test_ingest_document_success() -> None:
     assert response.chunks_indexed == 2
 
     mock_vector.ensure_collection.assert_awaited_once_with(collection_name="test_rag")
+    mock_vector.create_payload_index.assert_awaited_once_with(
+        collection_name="test_rag",
+        field_name="organization_id",
+        field_schema=PayloadSchemaType.INTEGER,
+    )
     assert mock_llm.create_embedding.await_count == 2
     mock_vector.upsert_documents.assert_awaited_once()
 
@@ -59,6 +68,8 @@ async def test_ingest_document_success() -> None:
     points = upsert_kwargs["points"]
     assert len(points) == 2
     assert points[0].vector == [0.1, 0.2, 0.3]
+    assert points[0].payload["organization_id"] == 1
+    assert points[0].payload["document_id"] == 42
     assert points[0].payload["source"] == "guide.md"
     assert points[0].payload["page_number"] == 1
     assert points[0].payload["chunk_index"] == 0
@@ -83,6 +94,7 @@ async def test_ingest_document_empty_content_skips_vector_operations() -> None:
     response = await rag_service.ingest_document(
         file_bytes=b"   \n\t  ",
         filename="blank.txt",
+        organization_id=1,
         collection_name="test_rag",
     )
 
@@ -93,8 +105,8 @@ async def test_ingest_document_empty_content_skips_vector_operations() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ask_question_short_circuits_when_no_context_found() -> None:
-    """Verifies LLM generation is skipped if Qdrant returns no matching chunks."""
+async def test_ask_question_short_circuits_and_enforces_tenant_filter() -> None:
+    """Verifies Qdrant receives organization_id filter and short-circuits on empty."""
     mock_llm = MagicMock(spec=LLMService)
     mock_llm.create_embedding = AsyncMock(return_value=[0.1, 0.2, 0.3])
     mock_llm.generate_completion = AsyncMock()
@@ -109,6 +121,7 @@ async def test_ask_question_short_circuits_when_no_context_found() -> None:
 
     result = await rag_service.ask_question(
         question="What is the company vacation policy?",
+        organization_id=2,
         collection_name="test_rag",
         top_k=3,
         score_threshold=0.6,
@@ -122,6 +135,7 @@ async def test_ask_question_short_circuits_when_no_context_found() -> None:
         query_vector=[0.1, 0.2, 0.3],
         limit=15,
         score_threshold=0.6,
+        metadata_filters={"organization_id": 2},
     )
     mock_llm.generate_completion.assert_not_awaited()
 
@@ -134,6 +148,7 @@ async def test_ask_question_injects_context_and_returns_grounded_answer() -> Non
             id="point-1",
             score=0.89,
             payload={
+                "organization_id": 1,
                 "source": "handbook.pdf",
                 "page_number": 4,
                 "chunk_index": 0,
@@ -144,6 +159,7 @@ async def test_ask_question_injects_context_and_returns_grounded_answer() -> Non
             id="point-2",
             score=0.76,
             payload={
+                "organization_id": 1,
                 "source": "handbook.pdf",
                 "page_number": 5,
                 "chunk_index": 1,
@@ -171,6 +187,7 @@ async def test_ask_question_injects_context_and_returns_grounded_answer() -> Non
 
     result = await rag_service.ask_question(
         question="How many days of annual leave do employees get?",
+        organization_id=1,
         collection_name="hr_docs",
         use_reranker=False,
     )
@@ -179,6 +196,14 @@ async def test_ask_question_injects_context_and_returns_grounded_answer() -> Non
     assert len(result.sources) == 2
     assert len(result.cited_sources) == 1
     assert result.cited_sources[0].id == "point-1"
+
+    mock_vector.search_similar.assert_awaited_once_with(
+        collection_name="hr_docs",
+        query_vector=[0.5, 0.6, 0.7],
+        limit=15,
+        score_threshold=0.5,
+        metadata_filters={"organization_id": 1},
+    )
 
     gen_kwargs = mock_llm.generate_completion.call_args.kwargs
     assert gen_kwargs["system_prompt"] == RAG_SYSTEM_PROMPT
@@ -201,6 +226,7 @@ async def test_ask_question_fallback_on_malformed_json() -> None:
             id="point-1",
             score=0.85,
             payload={
+                "organization_id": 1,
                 "source": "policy.md",
                 "page_number": 1,
                 "chunk_index": 0,
@@ -225,6 +251,7 @@ async def test_ask_question_fallback_on_malformed_json() -> None:
 
     result = await rag_service.ask_question(
         question="When do deployment freezes happen?",
+        organization_id=1,
         collection_name="ops_docs",
         use_hybrid=False,
         use_reranker=False,
@@ -243,6 +270,7 @@ async def test_ask_question_hybrid_rrf_boosts_exact_keyword_match() -> None:
             id="chunk-generic-1",
             score=0.91,
             payload={
+                "organization_id": 1,
                 "source": "catalog.pdf",
                 "page_number": 1,
                 "chunk_index": 0,
@@ -253,6 +281,7 @@ async def test_ask_question_hybrid_rrf_boosts_exact_keyword_match() -> None:
             id="chunk-generic-2",
             score=0.88,
             payload={
+                "organization_id": 1,
                 "source": "catalog.pdf",
                 "page_number": 2,
                 "chunk_index": 1,
@@ -263,11 +292,13 @@ async def test_ask_question_hybrid_rrf_boosts_exact_keyword_match() -> None:
             id="chunk-sku-target",
             score=0.84,
             payload={
+                "organization_id": 1,
                 "source": "catalog.pdf",
                 "page_number": 3,
                 "chunk_index": 2,
-                "content": "Model SKU-94821 power supply"
-                "delivers 1200W Platinum efficiency.",
+                "content": (
+                    "Model SKU-94821 power supply delivers 1200W Platinum efficiency."
+                ),
             },
         ),
     ]
@@ -284,6 +315,7 @@ async def test_ask_question_hybrid_rrf_boosts_exact_keyword_match() -> None:
     rag_service = RAGService(llm_service=mock_llm, vector_service=mock_vector)
     result = await rag_service.ask_question(
         question="What is the wattage of SKU-94821?",
+        organization_id=1,
         collection_name="catalog_docs",
         top_k=2,
         use_hybrid=True,
@@ -302,6 +334,7 @@ async def test_ask_question_reranker_reorders_and_trims_candidates() -> None:
         id="chunk-1",
         score=0.88,
         payload={
+            "organization_id": 1,
             "source": "guide.md",
             "page_number": 1,
             "chunk_index": 0,
@@ -312,6 +345,7 @@ async def test_ask_question_reranker_reorders_and_trims_candidates() -> None:
         id="chunk-2",
         score=0.81,
         payload={
+            "organization_id": 1,
             "source": "guide.md",
             "page_number": 2,
             "chunk_index": 1,
@@ -350,6 +384,7 @@ async def test_ask_question_reranker_reorders_and_trims_candidates() -> None:
 
     result = await rag_service.ask_question(
         question="How frequently does WAL archiving run?",
+        organization_id=1,
         collection_name="ops_docs",
         top_k=1,
         use_hybrid=False,
@@ -376,6 +411,7 @@ async def test_ask_question_hyde_embeds_hypothetical_doc_but_keeps_original_quer
         id="chunk-wal",
         score=0.92,
         payload={
+            "organization_id": 1,
             "source": "handbook.md",
             "page_number": 1,
             "chunk_index": 0,
@@ -409,6 +445,7 @@ async def test_ask_question_hyde_embeds_hypothetical_doc_but_keeps_original_quer
 
     result = await rag_service.ask_question(
         question="wal backup frequency?",
+        organization_id=1,
         collection_name="ops_docs",
         top_k=1,
         use_hybrid=False,

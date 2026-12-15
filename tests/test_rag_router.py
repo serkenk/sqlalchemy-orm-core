@@ -7,17 +7,31 @@ import pytest_asyncio
 from fastapi import status
 from httpx import AsyncClient
 from openai import APIConnectionError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+import database
 import schemas
+from conftest import AsyncTestingSessionFactory
 from dependencies import get_rag_service
 from main import app
+from repositories.organization_repository import OrganizationRepository
+from repositories.user_repository import UserRepository
 from security import create_access_token
 from services.rag_service import RAGService
 
 
 @pytest_asyncio.fixture
-async def auth_headers(client: AsyncClient) -> dict[str, str]:
-    """Registers a test user and returns Bearer authorization headers."""
+async def tenant_user_context(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> dict[str, object]:
+    """Creates Organization 1, assigns a registered user, and returns auth headers."""
+    org_repo = OrganizationRepository(db_session)
+    user_repo = UserRepository(db_session)
+
+    org = await org_repo.create(
+        schemas.OrganizationCreate(name="Acme Corp", slug="acme-corp")
+    )
     reg_res = await client.post(
         "/register",
         json={
@@ -27,6 +41,45 @@ async def auth_headers(client: AsyncClient) -> dict[str, str]:
         },
     )
     user_id = reg_res.json()["id"]
+    user = await user_repo.get_by_id(user_id=user_id)
+    assert user is not None
+    await org_repo.assign_user(user=user, org_id=org.id)
+    await db_session.commit()
+
+    token = create_access_token(subject=user_id)
+    return {
+        "org_id": org.id,
+        "user_id": user_id,
+        "headers": {"Authorization": f"Bearer {token}"},
+    }
+
+
+@pytest_asyncio.fixture
+async def second_tenant_headers(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> dict[str, str]:
+    """Creates Organization 2 and returns auth headers for cross-tenant isolation."""
+    org_repo = OrganizationRepository(db_session)
+    user_repo = UserRepository(db_session)
+
+    org_b = await org_repo.create(
+        schemas.OrganizationCreate(name="Beta Labs", slug="beta-labs")
+    )
+    reg_res = await client.post(
+        "/register",
+        json={
+            "username": "beta_tester",
+            "email": "beta_tester@example.com",
+            "password": "password123",
+        },
+    )
+    user_id = reg_res.json()["id"]
+    user = await user_repo.get_by_id(user_id=user_id)
+    assert user is not None
+    await org_repo.assign_user(user=user, org_id=org_b.id)
+    await db_session.commit()
+
     token = create_access_token(subject=user_id)
     return {"Authorization": f"Bearer {token}"}
 
@@ -48,12 +101,16 @@ async def override_rag_dep(
 
 
 @pytest.mark.asyncio
-async def test_upload_document_success(
+async def test_upload_document_queues_background_job_and_marks_ready(
     client: AsyncClient,
-    auth_headers: dict[str, str],
+    tenant_user_context: dict[str, object],
+    second_tenant_headers: dict[str, str],
     override_rag_dep: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verifies authenticated multipart upload returns HTTP 201 with ingest stats."""
+    """Verifies HTTP 202 queuing, PROCESSING ->
+    READY transition, and tenant isolation."""
+    monkeypatch.setattr(database, "AsyncSessionFactory", AsyncTestingSessionFactory)
     override_rag_dep.ingest_document = AsyncMock(
         return_value=schemas.RAGIngestResponse(
             collection_name="engineering_docs",
@@ -62,25 +119,112 @@ async def test_upload_document_success(
         )
     )
 
+    headers = tenant_user_context["headers"]
+    assert isinstance(headers, dict)
+    org_id = tenant_user_context["org_id"]
+    assert isinstance(org_id, int)
+
     file_content = b"# Architecture\n\nAsync FastAPI with Qdrant vector store."
     response = await client.post(
         "/rag/upload",
         files={"file": ("architecture.md", file_content, "text/markdown")},
         data={"collection_name": "engineering_docs"},
-        headers=auth_headers,
+        headers=headers,
     )
 
-    assert response.status_code == status.HTTP_201_CREATED
-    assert response.json() == {
-        "collection_name": "engineering_docs",
-        "source": "architecture.md",
-        "chunks_indexed": 4,
-    }
+    assert response.status_code == status.HTTP_202_ACCEPTED
+    queued_data = response.json()
+    doc_id = queued_data["id"]
+    assert queued_data["organization_id"] == org_id
+    assert queued_data["filename"] == "architecture.md"
+    assert queued_data["status"] == "PROCESSING"
+    assert queued_data["chunk_count"] == 0
+
     override_rag_dep.ingest_document.assert_awaited_once_with(
         file_bytes=file_content,
         filename="architecture.md",
+        organization_id=org_id,
+        document_id=doc_id,
         collection_name="engineering_docs",
     )
+
+    # Verify background task updated document status to READY
+    status_res = await client.get(f"/rag/documents/{doc_id}", headers=headers)
+    assert status_res.status_code == status.HTTP_200_OK
+    status_data = status_res.json()
+    assert status_data["status"] == "READY"
+    assert status_data["chunk_count"] == 4
+    assert status_data["error_message"] is None
+
+    # Cross-tenant isolation: Organization 2 must receive 404 for Organization 1's doc
+    cross_res = await client.get(
+        f"/rag/documents/{doc_id}", headers=second_tenant_headers
+    )
+    assert cross_res.status_code == status.HTTP_404_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_upload_document_background_failure_marks_failed(
+    client: AsyncClient,
+    tenant_user_context: dict[str, object],
+    override_rag_dep: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies background ingestion exception updates document status to FAILED."""
+    monkeypatch.setattr(database, "AsyncSessionFactory", AsyncTestingSessionFactory)
+    mock_request = httpx.Request("POST", "http://localhost:11434/v1/embeddings")
+    override_rag_dep.ingest_document = AsyncMock(
+        side_effect=APIConnectionError(request=mock_request)
+    )
+
+    headers = tenant_user_context["headers"]
+    assert isinstance(headers, dict)
+
+    response = await client.post(
+        "/rag/upload",
+        files={"file": ("guide.md", b"# Guide\n\nContent", "text/markdown")},
+        headers=headers,
+    )
+    assert response.status_code == status.HTTP_202_ACCEPTED
+    doc_id = response.json()["id"]
+
+    status_res = await client.get(f"/rag/documents/{doc_id}", headers=headers)
+    assert status_res.status_code == status.HTTP_200_OK
+    status_data = status_res.json()
+    assert status_data["status"] == "FAILED"
+    assert status_data["chunk_count"] == 0
+    assert status_data["error_message"] is not None
+
+
+@pytest.mark.asyncio
+async def test_rag_endpoints_forbidden_without_organization(
+    client: AsyncClient,
+) -> None:
+    """Verifies users without an organization receive HTTP 403 Forbidden."""
+    reg_res = await client.post(
+        "/register",
+        json={
+            "username": "no_org_user",
+            "email": "noorg@example.com",
+            "password": "password123",
+        },
+    )
+    token = create_access_token(subject=reg_res.json()["id"])
+    headers = {"Authorization": f"Bearer {token}"}
+
+    upload_res = await client.post(
+        "/rag/upload",
+        files={"file": ("notes.txt", b"Sample text", "text/plain")},
+        headers=headers,
+    )
+    assert upload_res.status_code == status.HTTP_403_FORBIDDEN
+
+    ask_res = await client.post(
+        "/rag/ask",
+        json={"question": "What are the core hours?"},
+        headers=headers,
+    )
+    assert ask_res.status_code == status.HTTP_403_FORBIDDEN
 
 
 @pytest.mark.asyncio
@@ -96,18 +240,16 @@ async def test_upload_document_unauthorized(client: AsyncClient) -> None:
 @pytest.mark.asyncio
 async def test_upload_document_unsupported_format(
     client: AsyncClient,
-    auth_headers: dict[str, str],
-    override_rag_dep: MagicMock,
+    tenant_user_context: dict[str, object],
 ) -> None:
-    """Verifies ValueError during document parsing maps to HTTP 400 Bad Request."""
-    override_rag_dep.ingest_document = AsyncMock(
-        side_effect=ValueError("Unsupported file format: .csv")
-    )
+    """Verifies unsupported file extensions are rejected synchronously with HTTP 400."""
+    headers = tenant_user_context["headers"]
+    assert isinstance(headers, dict)
 
     response = await client.post(
         "/rag/upload",
         files={"file": ("records.csv", b"id,name\n1,test", "text/csv")},
-        headers=auth_headers,
+        headers=headers,
     )
 
     assert response.status_code == status.HTTP_400_BAD_REQUEST
@@ -115,41 +257,22 @@ async def test_upload_document_unsupported_format(
 
 
 @pytest.mark.asyncio
-async def test_upload_document_upstream_error(
+async def test_ask_rag_success_passes_organization_id(
     client: AsyncClient,
-    auth_headers: dict[str, str],
+    tenant_user_context: dict[str, object],
     override_rag_dep: MagicMock,
 ) -> None:
-    """Verifies upstream embedding/vector connection failures map to HTTP 502."""
-    mock_request = httpx.Request("POST", "http://localhost:11434/v1/embeddings")
-    override_rag_dep.ingest_document = AsyncMock(
-        side_effect=APIConnectionError(request=mock_request)
-    )
+    """Verifies authenticated POST /rag/ask passes user's organization_id to service."""
+    headers = tenant_user_context["headers"]
+    assert isinstance(headers, dict)
+    org_id = tenant_user_context["org_id"]
+    assert isinstance(org_id, int)
 
-    response = await client.post(
-        "/rag/upload",
-        files={"file": ("guide.md", b"# Guide\n\nContent", "text/markdown")},
-        headers=auth_headers,
-    )
-
-    assert response.status_code == status.HTTP_502_BAD_GATEWAY
-    assert (
-        response.json()["detail"]
-        == "RAG ingestion upstream service is currently unavailable."
-    )
-
-
-@pytest.mark.asyncio
-async def test_ask_rag_success(
-    client: AsyncClient,
-    auth_headers: dict[str, str],
-    override_rag_dep: MagicMock,
-) -> None:
-    """Verifies authenticated POST /rag/ask returns grounded answer and citations."""
     hit = schemas.SemanticSearchResult(
         id="chunk-uuid-1",
         score=0.91,
         payload={
+            "organization_id": org_id,
             "source": "handbook.md",
             "page_number": 1,
             "chunk_index": 0,
@@ -173,7 +296,7 @@ async def test_ask_rag_success(
             "top_k": 3,
             "score_threshold": 0.6,
         },
-        headers=auth_headers,
+        headers=headers,
     )
 
     assert response.status_code == status.HTTP_200_OK
@@ -185,6 +308,7 @@ async def test_ask_rag_success(
     assert data["cited_sources"][0]["id"] == "chunk-uuid-1"
     override_rag_dep.ask_question.assert_awaited_once_with(
         question="What are the core hours?",
+        organization_id=org_id,
         collection_name="handbook_docs",
         top_k=3,
         score_threshold=0.6,
@@ -197,10 +321,13 @@ async def test_ask_rag_success(
 @pytest.mark.asyncio
 async def test_ask_rag_upstream_error(
     client: AsyncClient,
-    auth_headers: dict[str, str],
+    tenant_user_context: dict[str, object],
     override_rag_dep: MagicMock,
 ) -> None:
     """Verifies upstream LLM/Qdrant errors during /rag/ask map to HTTP 502."""
+    headers = tenant_user_context["headers"]
+    assert isinstance(headers, dict)
+
     mock_request = httpx.Request("POST", "http://localhost:11434/v1/chat/completions")
     override_rag_dep.ask_question = AsyncMock(
         side_effect=APIConnectionError(request=mock_request)
@@ -209,7 +336,7 @@ async def test_ask_rag_upstream_error(
     response = await client.post(
         "/rag/ask",
         json={"question": "What is the backup retention policy?"},
-        headers=auth_headers,
+        headers=headers,
     )
 
     assert response.status_code == status.HTTP_502_BAD_GATEWAY

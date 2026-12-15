@@ -44,6 +44,7 @@ async def main() -> None:
     ingest_res = await rag_service.ingest_document(
         file_bytes=SAMPLE_POLICY_DOC.encode("utf-8"),
         filename="cloud_security_standard_2026.md",
+        organization_id=1,
         collection_name=COLLECTION_NAME,
     )
     print(

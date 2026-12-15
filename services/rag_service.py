@@ -1,7 +1,7 @@
 from uuid import uuid4
 
 from pydantic import ValidationError
-from qdrant_client.models import PointStruct
+from qdrant_client.models import PayloadSchemaType, PointStruct
 
 import schemas
 from services.document_parser import DocumentParserService
@@ -54,9 +54,11 @@ class RAGService:
         self,
         file_bytes: bytes,
         filename: str,
+        organization_id: int,
+        document_id: int | None = None,
         collection_name: str = "rag_documents",
     ) -> schemas.RAGIngestResponse:
-        """Parses, chunks, embeds, and indexes a document into Qdrant."""
+        """Parses, chunks, embeds, and indexes a tenant-scoped document into Qdrant."""
         pages = self.parser.parse_bytes(file_bytes=file_bytes, filename=filename)
         chunks = self.chunker.chunk_pages(pages)
 
@@ -67,21 +69,32 @@ class RAGService:
                 chunks_indexed=0,
             )
 
-        await self.vector.ensure_collection(collection_name=collection_name)
+        created = await self.vector.ensure_collection(collection_name=collection_name)
+        if created:
+            await self.vector.create_payload_index(
+                collection_name=collection_name,
+                field_name="organization_id",
+                field_schema=PayloadSchemaType.INTEGER,
+            )
 
         points: list[PointStruct] = []
         for chunk in chunks:
             embedding = await self.llm.create_embedding(chunk.content)
+            payload: dict[str, object] = {
+                "organization_id": organization_id,
+                "source": chunk.source,
+                "page_number": chunk.page_number,
+                "chunk_index": chunk.chunk_index,
+                "content": chunk.content,
+            }
+            if document_id is not None:
+                payload["document_id"] = document_id
+
             points.append(
                 PointStruct(
                     id=str(uuid4()),
                     vector=embedding,
-                    payload={
-                        "source": chunk.source,
-                        "page_number": chunk.page_number,
-                        "chunk_index": chunk.chunk_index,
-                        "content": chunk.content,
-                    },
+                    payload=payload,
                 )
             )
 
@@ -99,6 +112,7 @@ class RAGService:
     async def ask_question(
         self,
         question: str,
+        organization_id: int,
         collection_name: str = "rag_documents",
         top_k: int = 3,
         score_threshold: float = 0.5,
@@ -122,6 +136,7 @@ class RAGService:
             query_vector=query_vector,
             limit=search_limit,
             score_threshold=score_threshold,
+            metadata_filters={"organization_id": organization_id},
         )
 
         if not dense_results:

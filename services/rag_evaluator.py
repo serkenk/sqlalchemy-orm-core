@@ -107,6 +107,7 @@ class RAGEvaluatorService:
     async def evaluate_dataset(
         self,
         questions: list[str],
+        organization_id: int = 1,
         collection_name: str = "rag_documents",
         top_k: int = 3,
         score_threshold: float = 0.5,
@@ -127,6 +128,7 @@ class RAGEvaluatorService:
         for question in questions:
             rag_response = await self.rag.ask_question(
                 question=question,
+                organization_id=organization_id,
                 collection_name=collection_name,
                 top_k=top_k,
                 score_threshold=score_threshold,

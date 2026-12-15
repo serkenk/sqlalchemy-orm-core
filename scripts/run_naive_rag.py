@@ -39,6 +39,7 @@ async def main() -> None:
     ingest_res = await rag_service.ingest_document(
         file_bytes=SAMPLE_HANDBOOK.encode("utf-8"),
         filename="engineering_handbook_2026.md",
+        organization_id=1,
         collection_name=COLLECTION_NAME,
     )
     print(
@@ -57,6 +58,7 @@ async def main() -> None:
         print(f"Question: {query}")
         response = await rag_service.ask_question(
             question=query,
+            organization_id=1,
             collection_name=COLLECTION_NAME,
             top_k=2,
             score_threshold=0.55,
