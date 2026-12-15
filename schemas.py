@@ -210,3 +210,21 @@ class RAGQueryResponse(BaseModel):
     answer: str
     sources: list[SemanticSearchResult]
     cited_sources: list[SemanticSearchResult] = Field(default_factory=list)
+
+
+# --- RAG EVALUATION SCHEMAS ---
+
+
+class RAGEvaluationResult(BaseModel):
+    question: str = Field(..., min_length=1)
+    answer: str = Field(..., min_length=1)
+    faithfulness_score: float = Field(..., ge=0.0, le=1.0)
+    relevance_score: float = Field(..., ge=0.0, le=1.0)
+    reasoning: str = Field(..., min_length=1)
+
+
+class RAGEvaluationReport(BaseModel):
+    total_samples: int = Field(..., ge=0)
+    avg_faithfulness: float = Field(..., ge=0.0, le=1.0)
+    avg_relevance: float = Field(..., ge=0.0, le=1.0)
+    results: list[RAGEvaluationResult] = Field(default_factory=list)
