@@ -1,4 +1,5 @@
 import json
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from pydantic import ValidationError
@@ -130,6 +131,31 @@ class LLMService:
         response = await self.client.chat.completions.create(**kwargs)
         content: str | None = response.choices[0].message.content
         return content if content is not None else ""
+
+    async def generate_completion_stream(
+        self,
+        prompt: str,
+        system_prompt: str = "You are a helpful AI backend assistant.",
+        temperature: float = 0.7,
+        max_tokens: int = 500,
+    ) -> AsyncGenerator[str, None]:
+        """Streams completion tokens asynchronously from the configured LLM."""
+        stream = await self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+        )
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta_content: str | None = chunk.choices[0].delta.content
+            if delta_content:
+                yield delta_content
 
     async def generate_sql_query(self, user_query: str) -> str:
         """Generates a read-only SQL query using strict system prompt guardrails."""

@@ -262,6 +262,7 @@ class RAGQueryRequest(BaseModel):
     use_hybrid: bool = Field(default=True)
     use_reranker: bool = Field(default=True)
     use_hyde: bool = Field(default=False)
+    conversation_id: int | None = Field(default=None, ge=1)
 
 
 class RAGGroundedOutput(BaseModel):

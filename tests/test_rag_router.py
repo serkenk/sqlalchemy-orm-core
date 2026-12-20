@@ -14,10 +14,12 @@ import schemas
 from conftest import AsyncTestingSessionFactory
 from dependencies import get_rag_service
 from main import app
+from repositories.conversation_repository import ConversationRepository
 from repositories.organization_repository import OrganizationRepository
 from repositories.user_repository import UserRepository
 from security import create_access_token
-from services.rag_service import RAGService
+from services.llm_service import LLMService
+from services.rag_service import NO_CONTEXT_ANSWER, RAGService
 
 
 @pytest_asyncio.fixture
@@ -344,3 +346,120 @@ async def test_ask_rag_upstream_error(
         response.json()["detail"]
         == "RAG retrieval or generation service is currently unavailable."
     )
+
+
+@pytest.mark.asyncio
+async def test_ask_rag_stream_persists_conversation_and_emits_sse(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    tenant_user_context: dict[str, object],
+    second_tenant_headers: dict[str, str],
+    override_rag_dep: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies SSE token streaming, DB message persistence, and cross-tenant 404."""
+    monkeypatch.setattr(database, "AsyncSessionFactory", AsyncTestingSessionFactory)
+
+    headers = tenant_user_context["headers"]
+    assert isinstance(headers, dict)
+    org_id = tenant_user_context["org_id"]
+    assert isinstance(org_id, int)
+
+    hit = schemas.SemanticSearchResult(
+        id="chunk-stream-1",
+        score=0.94,
+        payload={
+            "organization_id": org_id,
+            "source": "handbook.md",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": "Core hours are 10:00 to 15:00 TRT.",
+        },
+    )
+
+    async def fake_token_stream(
+        prompt: str,
+        system_prompt: str,
+        temperature: float = 0.0,
+        max_tokens: int = 500,
+    ) -> AsyncGenerator[str, None]:
+        yield "Core hours "
+        yield "are 10:00 to 15:00 TRT [1]."
+
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.generate_completion_stream = fake_token_stream
+    override_rag_dep.llm = mock_llm
+    override_rag_dep.retrieve_context = AsyncMock(return_value=[hit])
+    override_rag_dep.build_context_prompt = MagicMock(
+        return_value="<context>...</context>"
+    )
+
+    response = await client.post(
+        "/rag/ask/stream",
+        json={"question": "What are the core hours?"},
+        headers=headers,
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.headers["content-type"].startswith("text/event-stream")
+    body = response.text
+    assert "event: sources" in body
+    assert "event: token" in body
+    assert "Core hours " in body
+    assert "are 10:00 to 15:00 TRT [1]." in body
+    assert "event: done" in body
+
+    conv_repo = ConversationRepository(db_session)
+    user_id = tenant_user_context["user_id"]
+    assert isinstance(user_id, int)
+    conversations = await conv_repo.list_by_user_and_org(
+        user_id=user_id,
+        organization_id=org_id,
+    )
+    assert len(conversations) == 1
+    conv = conversations[0]
+    assert len(conv.messages) == 2
+    assert conv.messages[0].role == "user"
+    assert conv.messages[0].content == "What are the core hours?"
+    assert conv.messages[1].role == "assistant"
+    assert conv.messages[1].content == "Core hours are 10:00 to 15:00 TRT [1]."
+    assert conv.messages[1].citations_json is not None
+
+    # Cross-tenant isolation: Org 2 must receive 404 for Org 1's conversation_id
+    cross_res = await client.post(
+        "/rag/ask/stream",
+        json={
+            "question": "Can I read Org 1 conversation?",
+            "conversation_id": conv.id,
+        },
+        headers=second_tenant_headers,
+    )
+    assert cross_res.status_code == status.HTTP_404_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_ask_rag_stream_no_context_short_circuit(
+    client: AsyncClient,
+    tenant_user_context: dict[str, object],
+    override_rag_dep: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies empty retrieval short-circuits streaming without calling LLM."""
+    monkeypatch.setattr(database, "AsyncSessionFactory", AsyncTestingSessionFactory)
+
+    headers = tenant_user_context["headers"]
+    assert isinstance(headers, dict)
+
+    mock_llm = MagicMock(spec=LLMService)
+    override_rag_dep.llm = mock_llm
+    override_rag_dep.retrieve_context = AsyncMock(return_value=[])
+
+    response = await client.post(
+        "/rag/ask/stream",
+        json={"question": "What is the travel budget?"},
+        headers=headers,
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert NO_CONTEXT_ANSWER in response.text
+    assert "event: done" in response.text

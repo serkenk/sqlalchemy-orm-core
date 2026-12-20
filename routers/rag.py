@@ -1,3 +1,5 @@
+import json
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Annotated
 
@@ -11,6 +13,7 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.responses import StreamingResponse
 from openai import APIConnectionError, APIStatusError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -19,9 +22,14 @@ import database
 import models
 import schemas
 from dependencies import CurrentUser, DbSession, RAGServiceDep, RateLimiter
+from repositories.conversation_repository import ConversationRepository
 from repositories.document_repository import DocumentRepository
 from services.document_parser import DocumentParserService
-from services.rag_service import RAGService
+from services.rag_service import (
+    NO_CONTEXT_ANSWER,
+    RAG_STREAM_SYSTEM_PROMPT,
+    RAGService,
+)
 
 router = APIRouter(
     prefix="/rag",
@@ -190,3 +198,119 @@ async def ask_rag_endpoint(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="RAG retrieval or generation service is currently unavailable.",
         ) from exc
+
+
+def _format_sse(event: str, data: dict[str, object]) -> str:
+    """Formats a single Server-Sent Event frame."""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post(
+    "/ask/stream",
+    dependencies=[Depends(RateLimiter(times=10, seconds=60))],
+)
+async def ask_rag_stream_endpoint(
+    request: schemas.RAGQueryRequest,
+    db: DbSession,
+    current_user: CurrentUser,
+    rag_service: RAGServiceDep,
+) -> StreamingResponse:
+    """Streams grounded RAG tokens via SSE and persists conversation history."""
+    org_id = _require_organization_id(current_user)
+    conv_repo = ConversationRepository(db)
+
+    if request.conversation_id is not None:
+        conversation = await conv_repo.get_by_id_for_org(
+            conversation_id=request.conversation_id,
+            organization_id=org_id,
+        )
+        if conversation is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Conversation not found.",
+            )
+    else:
+        title = request.question[:80]
+        conversation = await conv_repo.create(
+            organization_id=org_id,
+            user_id=current_user.id,
+            title=title,
+        )
+
+    await conv_repo.add_message(
+        conversation_id=conversation.id,
+        role="user",
+        content=request.question,
+    )
+    conversation_id = conversation.id
+    await db.commit()
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        full_answer_parts: list[str] = []
+        serialized_sources: list[dict[str, object]] = []
+
+        try:
+            results = await rag_service.retrieve_context(
+                question=request.question,
+                organization_id=org_id,
+                collection_name=request.collection_name,
+                top_k=request.top_k,
+                score_threshold=request.score_threshold,
+                use_hybrid=request.use_hybrid,
+                use_reranker=request.use_reranker,
+                use_hyde=request.use_hyde,
+            )
+
+            serialized_sources = [item.model_dump(mode="json") for item in results]
+            yield _format_sse(
+                "sources",
+                {"conversation_id": conversation_id, "sources": serialized_sources},
+            )
+
+            if not results:
+                full_answer_parts.append(NO_CONTEXT_ANSWER)
+                yield _format_sse("token", {"text": NO_CONTEXT_ANSWER})
+            else:
+                user_prompt = rag_service.build_context_prompt(
+                    question=request.question,
+                    results=results,
+                )
+                async for token in rag_service.llm.generate_completion_stream(
+                    prompt=user_prompt,
+                    system_prompt=RAG_STREAM_SYSTEM_PROMPT,
+                    temperature=0.0,
+                    max_tokens=500,
+                ):
+                    full_answer_parts.append(token)
+                    yield _format_sse("token", {"text": token})
+
+            final_answer = "".join(full_answer_parts).strip()
+            citations_json = (
+                json.dumps(serialized_sources, ensure_ascii=False)
+                if serialized_sources
+                else None
+            )
+
+            async with database.AsyncSessionFactory() as session:
+                stream_conv_repo = ConversationRepository(session)
+                await stream_conv_repo.add_message(
+                    conversation_id=conversation_id,
+                    role="assistant",
+                    content=final_answer,
+                    citations_json=citations_json,
+                )
+                await session.commit()
+
+            yield _format_sse("done", {"conversation_id": conversation_id})
+        except (APIConnectionError, APIStatusError, Exception) as exc:
+            yield _format_sse("error", {"detail": str(exc)})
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
