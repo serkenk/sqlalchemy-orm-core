@@ -21,7 +21,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import database
 import models
 import schemas
-from dependencies import CurrentUser, DbSession, RAGServiceDep, RateLimiter
+from dependencies import (
+    CurrentUser,
+    DbSession,
+    RAGServiceDep,
+    RateLimiter,
+    SemanticCacheDep,
+)
 from repositories.conversation_repository import ConversationRepository
 from repositories.document_repository import DocumentRepository
 from services.document_parser import DocumentParserService
@@ -179,11 +185,32 @@ async def ask_rag_endpoint(
     request: schemas.RAGQueryRequest,
     current_user: CurrentUser,
     rag_service: RAGServiceDep,
+    semantic_cache: SemanticCacheDep,
 ) -> schemas.RAGQueryResponse:
-    """Retrieves tenant-scoped document chunks and generates a grounded answer."""
+    """Retrieves tenant-scoped chunks with Redis semantic caching and answers."""
     org_id = _require_organization_id(current_user)
     try:
-        return await rag_service.ask_question(
+        query_vector = await rag_service.llm.create_embedding(request.question)
+        cached = await semantic_cache.get(
+            organization_id=org_id,
+            collection_name=request.collection_name,
+            query_vector=query_vector,
+        )
+        if cached is not None:
+            return schemas.RAGQueryResponse(
+                question=request.question,
+                answer=cached["answer"],
+                sources=[
+                    schemas.SemanticSearchResult.model_validate(item)
+                    for item in cached["sources"]
+                ],
+                cited_sources=[
+                    schemas.SemanticSearchResult.model_validate(item)
+                    for item in cached["cited_sources"]
+                ],
+            )
+
+        response = await rag_service.ask_question(
             question=request.question,
             organization_id=org_id,
             collection_name=request.collection_name,
@@ -193,6 +220,18 @@ async def ask_rag_endpoint(
             use_reranker=request.use_reranker,
             use_hyde=request.use_hyde,
         )
+        if response.sources and response.answer != NO_CONTEXT_ANSWER:
+            await semantic_cache.set(
+                organization_id=org_id,
+                collection_name=request.collection_name,
+                query_vector=query_vector,
+                answer=response.answer,
+                sources=[item.model_dump(mode="json") for item in response.sources],
+                cited_sources=[
+                    item.model_dump(mode="json") for item in response.cited_sources
+                ],
+            )
+        return response
     except (APIConnectionError, APIStatusError, Exception) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

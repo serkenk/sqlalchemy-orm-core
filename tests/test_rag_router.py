@@ -281,6 +281,9 @@ async def test_ask_rag_success_passes_organization_id(
             "content": "Core hours are 10:00 to 15:00 TRT.",
         },
     )
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.create_embedding = AsyncMock(return_value=[1.0, 0.0, 0.0])
+    override_rag_dep.llm = mock_llm
     override_rag_dep.ask_question = AsyncMock(
         return_value=schemas.RAGQueryResponse(
             question="What are the core hours?",
@@ -330,6 +333,9 @@ async def test_ask_rag_upstream_error(
     headers = tenant_user_context["headers"]
     assert isinstance(headers, dict)
 
+    mock_llm = MagicMock(spec=LLMService)
+    mock_llm.create_embedding = AsyncMock(return_value=[0.0, 1.0, 0.0])
+    override_rag_dep.llm = mock_llm
     mock_request = httpx.Request("POST", "http://localhost:11434/v1/chat/completions")
     override_rag_dep.ask_question = AsyncMock(
         side_effect=APIConnectionError(request=mock_request)
@@ -463,3 +469,71 @@ async def test_ask_rag_stream_no_context_short_circuit(
     assert response.status_code == status.HTTP_200_OK
     assert NO_CONTEXT_ANSWER in response.text
     assert "event: done" in response.text
+
+
+@pytest.mark.asyncio
+async def test_ask_rag_semantic_cache_hit_skips_ask_question(
+    client: AsyncClient,
+    tenant_user_context: dict[str, object],
+    override_rag_dep: MagicMock,
+) -> None:
+    """Verifies a semantic cache HIT returns cached answer without calling RAG/LLM."""
+    headers = tenant_user_context["headers"]
+    assert isinstance(headers, dict)
+    org_id = tenant_user_context["org_id"]
+    assert isinstance(org_id, int)
+
+    hit = schemas.SemanticSearchResult(
+        id="chunk-cache-1",
+        score=0.92,
+        payload={
+            "organization_id": org_id,
+            "source": "hr_policy.md",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": "Annual leave is 20 business days.",
+        },
+    )
+
+    mock_llm = MagicMock(spec=LLMService)
+    # First call stores vector [1.0, 0.0, 0.0]; second call uses cosine ~ 0.995
+    mock_llm.create_embedding = AsyncMock(
+        side_effect=[[1.0, 0.0, 0.0], [0.99, 0.1, 0.0]]
+    )
+    override_rag_dep.llm = mock_llm
+    override_rag_dep.ask_question = AsyncMock(
+        return_value=schemas.RAGQueryResponse(
+            question="What is the annual leave policy?",
+            answer="Employees receive 20 business days of annual leave [1].",
+            sources=[hit],
+            cited_sources=[hit],
+        )
+    )
+
+    # 1. Cache MISS -> calls ask_question and populates Redis
+    res_miss = await client.post(
+        "/rag/ask",
+        json={
+            "question": "What is the annual leave policy?",
+            "collection_name": "hr_cache_test",
+        },
+        headers=headers,
+    )
+    assert res_miss.status_code == status.HTTP_200_OK
+    assert override_rag_dep.ask_question.await_count == 1
+
+    # 2. Cache HIT -> semantically equivalent question skips ask_question
+    res_hit = await client.post(
+        "/rag/ask",
+        json={
+            "question": "How many annual leave days do we get?",
+            "collection_name": "hr_cache_test",
+        },
+        headers=headers,
+    )
+    assert res_hit.status_code == status.HTTP_200_OK
+    assert (
+        res_hit.json()["answer"]
+        == "Employees receive 20 business days of annual leave [1]."
+    )
+    assert override_rag_dep.ask_question.await_count == 1

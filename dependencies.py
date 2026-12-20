@@ -1,4 +1,3 @@
-# --- SONRASI ---
 from typing import Annotated
 
 import jwt
@@ -13,6 +12,7 @@ from repositories.user_repository import UserRepository
 from security import decode_access_token, oauth2_scheme
 from services.llm_service import LLMService
 from services.rag_service import RAGService
+from services.semantic_cache import SemanticCacheService
 
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 
@@ -108,3 +108,11 @@ def get_rag_service() -> RAGService:
 
 
 RAGServiceDep = Annotated[RAGService, Depends(get_rag_service)]
+
+
+def get_semantic_cache_service(redis: RedisSession) -> SemanticCacheService:
+    """Provides a tenant-scoped SemanticCacheService backed by Redis."""
+    return SemanticCacheService(redis_client=redis)
+
+
+SemanticCacheDep = Annotated[SemanticCacheService, Depends(get_semantic_cache_service)]
