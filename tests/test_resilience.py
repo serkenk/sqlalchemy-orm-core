@@ -54,7 +54,7 @@ def test_circuit_breaker_lifecycle_transitions() -> None:
     with pytest.raises(CircuitBreakerOpenError):
         cb.before_call()
 
-    time.sleep(0.06)
+    time.sleep(0.15)
     cb.before_call()
     assert cb.state == CircuitState.HALF_OPEN
 

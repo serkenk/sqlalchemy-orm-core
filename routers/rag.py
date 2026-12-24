@@ -31,6 +31,7 @@ from dependencies import (
 from repositories.conversation_repository import ConversationRepository
 from repositories.document_repository import DocumentRepository
 from services.document_parser import DocumentParserService
+from services.observability import log_telemetry_event, trace_span
 from services.rag_service import (
     NO_CONTEXT_ANSWER,
     RAG_STREAM_SYSTEM_PROMPT,
@@ -197,6 +198,12 @@ async def ask_rag_endpoint(
             query_vector=query_vector,
         )
         if cached is not None:
+            log_telemetry_event(
+                event="rag.cache",
+                cache_status="HIT",
+                organization_id=org_id,
+                collection_name=request.collection_name,
+            )
             return schemas.RAGQueryResponse(
                 question=request.question,
                 answer=cached["answer"],
@@ -210,16 +217,31 @@ async def ask_rag_endpoint(
                 ],
             )
 
-        response = await rag_service.ask_question(
-            question=request.question,
+        log_telemetry_event(
+            event="rag.cache",
+            cache_status="MISS",
             organization_id=org_id,
             collection_name=request.collection_name,
-            top_k=request.top_k,
-            score_threshold=request.score_threshold,
+        )
+        async with trace_span(
+            "rag.ask_question",
+            organization_id=org_id,
+            collection_name=request.collection_name,
             use_hybrid=request.use_hybrid,
             use_reranker=request.use_reranker,
             use_hyde=request.use_hyde,
-        )
+        ) as span:
+            response = await rag_service.ask_question(
+                question=request.question,
+                organization_id=org_id,
+                collection_name=request.collection_name,
+                top_k=request.top_k,
+                score_threshold=request.score_threshold,
+                use_hybrid=request.use_hybrid,
+                use_reranker=request.use_reranker,
+                use_hyde=request.use_hyde,
+            )
+            span["source_count"] = len(response.sources)
         if response.sources and response.answer != NO_CONTEXT_ANSWER:
             await semantic_cache.set(
                 organization_id=org_id,
@@ -289,16 +311,23 @@ async def ask_rag_stream_endpoint(
         serialized_sources: list[dict[str, object]] = []
 
         try:
-            results = await rag_service.retrieve_context(
-                question=request.question,
+            async with trace_span(
+                "rag.stream_retrieve",
                 organization_id=org_id,
                 collection_name=request.collection_name,
-                top_k=request.top_k,
-                score_threshold=request.score_threshold,
-                use_hybrid=request.use_hybrid,
-                use_reranker=request.use_reranker,
-                use_hyde=request.use_hyde,
-            )
+                conversation_id=conversation_id,
+            ) as span:
+                results = await rag_service.retrieve_context(
+                    question=request.question,
+                    organization_id=org_id,
+                    collection_name=request.collection_name,
+                    top_k=request.top_k,
+                    score_threshold=request.score_threshold,
+                    use_hybrid=request.use_hybrid,
+                    use_reranker=request.use_reranker,
+                    use_hyde=request.use_hyde,
+                )
+                span["source_count"] = len(results)
 
             serialized_sources = [item.model_dump(mode="json") for item in results]
             yield _format_sse(
