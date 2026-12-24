@@ -154,3 +154,21 @@ async def test_create_post_for_user_endpoint(client: AsyncClient):
     data = response.json()
     assert data["user_id"] == user_id
     assert data["title"] == post_payload["title"]
+
+
+@pytest.mark.asyncio
+async def test_update_post_not_found(client: AsyncClient, authenticated_user):
+    _, headers = authenticated_user
+    response = await client.put(
+        "/posts/99999",
+        json={"title": "Missing", "content": "Post does not exist."},
+        headers=headers,
+    )
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_delete_post_not_found(client: AsyncClient, authenticated_user):
+    _, headers = authenticated_user
+    response = await client.delete("/posts/99999", headers=headers)
+    assert response.status_code == status.HTTP_404_NOT_FOUND

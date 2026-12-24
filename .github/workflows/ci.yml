@@ -70,4 +70,4 @@ jobs:
           ACCESS_TOKEN_EXPIRE_MINUTES: 30
           REFRESH_TOKEN_EXPIRE_DAYS: 7
         run: |
-          pytest -v
+          pytest -v --cov=. --cov-report=term-missing

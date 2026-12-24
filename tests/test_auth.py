@@ -90,3 +90,59 @@ async def test_login_invalid_password(client: AsyncClient):
     )
 
     assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+# 5. Geçerli Refresh Token İle Yeni Token Çifti Alma Senaryosu
+@pytest.mark.asyncio
+async def test_refresh_token_success(client: AsyncClient):
+    register_payload = {
+        "username": "refreshuser",
+        "email": "refresh@example.com",
+        "password": "correctpassword",
+    }
+    await client.post("/register", json=register_payload)
+
+    login_res = await client.post(
+        "/login",
+        data={"username": "refreshuser", "password": "correctpassword"},
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    refresh_token = login_res.json()["refresh_token"]
+
+    response = await client.post("/refresh", json={"refresh_token": refresh_token})
+    assert response.status_code == status.HTTP_200_OK
+    data = response.json()
+    assert "access_token" in data
+    assert "refresh_token" in data
+    assert data["token_type"] == "bearer"
+
+
+# 6. Access Token'ın Refresh Endpoint'ine Gönderilmesi (401)
+@pytest.mark.asyncio
+async def test_refresh_token_rejects_access_token(client: AsyncClient):
+    register_payload = {
+        "username": "wrongtypeuser",
+        "email": "wrongtype@example.com",
+        "password": "correctpassword",
+    }
+    await client.post("/register", json=register_payload)
+
+    login_res = await client.post(
+        "/login",
+        data={"username": "wrongtypeuser", "password": "correctpassword"},
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    access_token = login_res.json()["access_token"]
+
+    response = await client.post("/refresh", json={"refresh_token": access_token})
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+
+# 7. Geçersiz / Bozuk Refresh Token Denemesi (401)
+@pytest.mark.asyncio
+async def test_refresh_token_invalid(client: AsyncClient):
+    response = await client.post(
+        "/refresh",
+        json={"refresh_token": "invalid.jwt.token"},
+    )
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
