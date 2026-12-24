@@ -1,11 +1,20 @@
 import json
-from collections.abc import AsyncGenerator
-from typing import Any
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import Any, TypeVar
 
 from pydantic import ValidationError
+from tenacity import (
+    AsyncRetrying,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 import schemas
 from config import settings
+from services.resilience import CircuitBreaker, is_retryable_llm_error
+
+T = TypeVar("T")
 
 DB_SCHEMA_CONTEXT = (
     "DATABASE SCHEMA (PostgreSQL):\n"
@@ -85,12 +94,45 @@ class LLMService:
         embedding_model: str | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
+        max_retries: int = 3,
+        retry_min_wait: float = 0.5,
+        retry_max_wait: float = 4.0,
     ) -> None:
         self._client = client
         self.model = model or settings.OLLAMA_MODEL
         self.embedding_model = embedding_model or settings.OLLAMA_EMBEDDING_MODEL
         self.base_url = base_url or f"{settings.OLLAMA_BASE_URL}/v1"
         self.api_key = api_key or "ollama"
+        self.circuit_breaker = circuit_breaker or CircuitBreaker()
+        self.max_retries = max_retries
+        self.retry_min_wait = retry_min_wait
+        self.retry_max_wait = retry_max_wait
+
+    async def _execute_with_resilience(
+        self, operation: Callable[[], Awaitable[T]]
+    ) -> T:
+        """Executes an outbound LLM call with Circuit Breaker and
+        Exponential Backoff."""
+        self.circuit_breaker.before_call()
+        try:
+            async for attempt in AsyncRetrying(
+                stop=stop_after_attempt(self.max_retries),
+                wait=wait_exponential(
+                    multiplier=self.retry_min_wait,
+                    min=self.retry_min_wait,
+                    max=self.retry_max_wait,
+                ),
+                retry=retry_if_exception(is_retryable_llm_error),
+                reraise=True,
+            ):
+                with attempt:
+                    result = await operation()
+            self.circuit_breaker.record_success()
+            return result
+        except Exception:
+            self.circuit_breaker.record_failure()
+            raise
 
     @property
     def client(self) -> Any:
@@ -128,7 +170,9 @@ class LLMService:
         if response_format is not None:
             kwargs["response_format"] = response_format
 
-        response = await self.client.chat.completions.create(**kwargs)
+        response = await self._execute_with_resilience(
+            lambda: self.client.chat.completions.create(**kwargs)
+        )
         content: str | None = response.choices[0].message.content
         return content if content is not None else ""
 
@@ -231,9 +275,11 @@ class LLMService:
 
     async def create_embedding(self, text: str) -> list[float]:
         """Generates a dense vector embedding for the given input text."""
-        response = await self.client.embeddings.create(
-            model=self.embedding_model,
-            input=text,
+        response = await self._execute_with_resilience(
+            lambda: self.client.embeddings.create(
+                model=self.embedding_model,
+                input=text,
+            )
         )
         embedding: list[float] = response.data[0].embedding
         return embedding
