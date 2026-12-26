@@ -51,6 +51,7 @@ omit = [
     "export_project.py",
     "conftest.py",
     "create_test_db.py",
+    "locustfile.py",
 ]
 
 [tool.coverage.report]
